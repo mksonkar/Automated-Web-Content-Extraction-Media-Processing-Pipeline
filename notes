@@ -1,0 +1,120 @@
+Request URL
+https://igate.testpress.in/api/v2.3/contents/2508/attempts/
+Request Method
+POST
+Status Code
+201 Created
+Remote Address
+49.12.124.76:443
+Referrer Policy
+strict-origin-when-cross-origin
+allow
+GET, POST, HEAD, OPTIONS
+connection
+keep-alive
+content-length
+2052
+content-type
+application/json
+date
+Sat, 14 Feb 2026 14:25:41 GMT
+strict-transport-security
+max-age=31536000; includeSubDomains
+vary
+Cookie, Origin
+x-content-type-options
+nosniff
+x-frame-options
+DENY
+x-upstream
+135.181.218.208:8000
+x-xss-protection
+1; mode=block
+content-type
+application/json
+referer
+https://igate.testpress.in/courses/5/contents/2508/?content_detail_v2=true
+sec-ch-ua
+"Chromium";v="145", "Not:A-Brand";v="99"
+sec-ch-ua-mobile
+?0
+sec-ch-ua-platform
+"Linux"
+user-agent
+Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36
+x-csrftoken
+wVU0x8ixFjShOJpJHi0Wmgk7H1GAySvWOn9AoRn8ZkF7SwaIJVBHxsgSYQU4dqpD
+
+
+response = {
+    "id": 723240,
+    "object_id": 685186,
+    "object_url": "video",
+    "trophies": "NA",
+    "coins": "NA",
+    "assessment": null,
+    "video": {
+        "id": 685186,
+        "user": {
+            "id": 1087,
+            "url": "https://igate.testpress.in/api/v2.3/users/1087/",
+            "display_name": "5845a1d34286489abcea9e91ce1541cc",
+            "first_name": "",
+            "last_name": "",
+            "photo": "https://static.testpress.in/static/img/default_large_image.png",
+            "large_image": "https://static.testpress.in/static/img/default_large_image.png",
+            "medium_image": "https://static.testpress.in/static/img/default_medium_image.png",
+            "medium_small_image": "https://static.testpress.in/static/img/default_medium_small_image.png",
+            "small_image": "https://static.testpress.in/static/img/default_small_image.png",
+            "x_small_image": "https://static.testpress.in/static/img/default_x_small_image.png",
+            "mini_image": "https://static.testpress.in/static/img/default_mini_image.png"
+        },
+        "video_content": {
+            "title": "About Sum Of Subset",
+            "url": "",
+            "id": 2210,
+            "embed_code": "",
+            "duration": 1340,
+            "required_watch_duration": "13.4000"
+        },
+        "last_position": "0.0000",
+        "watched_duration": "0.0000",
+        "time_ranges": [],
+        "state": 1
+    },
+    "content": null,
+    "attachment": null,
+    "chapter_content": {
+        "order": 6,
+        "exam": null,
+        "practice": null,
+        "html_content_title": null,
+        "html_content_url": "https://igate.testpress.in/api/v2.3/contents/2508/html/",
+        "url": "https://igate.testpress.in/api/v2.3/contents/2508/",
+        "modified": "2025-07-12T16:50:23.912163+05:30",
+        "attempts_url": "https://igate.testpress.in/api/v2.3/contents/2508/attempts/",
+        "chapter_id": 359,
+        "chapter_slug": "unit-06-dynamic-programming-3s64fc58j4fd",
+        "chapter_url": "https://igate.testpress.in/api/v2.3/chapters/unit-06-dynamic-programming-3s64fc58j4fd/",
+        "id": 2508,
+        "video": {
+            "title": "About Sum Of Subset",
+            "url": "",
+            "id": 2210,
+            "embed_code": "",
+            "duration": 1340,
+            "required_watch_duration": "13.4000"
+        },
+        "name": "About Sum Of Subset",
+        "image": "https://static.testpress.in/static/img/videoicon.png",
+        "attachment": null,
+        "description": "",
+        "is_locked": false,
+        "attempts_count": 7,
+        "start": null,
+        "end": null,
+        "has_started": true,
+        "bookmark_id": null,
+        "comments_url": "https://igate.testpress.in/api/v2.3/contents/2508/comments/"
+    }
+}

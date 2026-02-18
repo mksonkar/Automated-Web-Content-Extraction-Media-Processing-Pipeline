@@ -1,0 +1,16 @@
+# personal
+api-mapping/
+backup-code-files/
+cred.txt
+notes/
+
+# runtime artifacts
+src/recordings/
+src/progress.json
+src/batch.lock
+
+# backups
+*.bak
+
+# node
+node_modules/
