@@ -29,7 +29,9 @@ function startRecorder(outputFile) {
     '--file', outputFile,
     '--codec', 'libx264',
     '--pixel-format', 'yuv420p',
-    '--framerate', '30'
+    '--framerate', '30',
+    '--codec-option', 'crf=26',
+    '--codec-option', 'preset=veryfast'
   ], { stdio: 'inherit' });
 }
 
@@ -136,6 +138,7 @@ async function handleVideo(page, { filename, duration }) {
   console.log(`Recording → ${filename}`);
 
   let recorder;
+  let recoveredFromStall = false;
 
   try {
     // Ensure video exists
@@ -220,11 +223,99 @@ async function handleVideo(page, { filename, duration }) {
     // Start recording
     recorder = startRecorder(outputFile);
 
-    // Wait for video completion
-    await page.waitForFunction(() => {
-      const v = document.querySelector('video');
-      return v && (v.ended || v.currentTime >= v.duration - 0.5);
-    }, { timeout: 0 });
+
+    // Wait for video completion with stall detection + unlimited auto recovery
+
+    while (true) {
+
+      const result = await page.evaluate(() => {
+        return new Promise((resolve) => {
+
+          const v = document.querySelector('video');
+          if (!v) return resolve({ type: 'error' });
+
+          let lastTime = v.currentTime;
+          let stalledFor = 0;
+
+          const CHECK_INTERVAL = 2000;
+          const MAX_STALL = 15000;
+
+          const interval = setInterval(() => {
+
+            if (v.ended || v.currentTime >= v.duration - 0.5) {
+              clearInterval(interval);
+              resolve({ type: 'ended' });
+              return;
+            }
+
+            if (v.currentTime === lastTime) {
+              stalledFor += CHECK_INTERVAL;
+            } else {
+              stalledFor = 0;
+              lastTime = v.currentTime;
+            }
+
+            if (stalledFor >= MAX_STALL) {
+              clearInterval(interval);
+              resolve({
+                type: 'stalled',
+                currentTime: v.currentTime
+              });
+            }
+
+          }, CHECK_INTERVAL);
+
+        });
+      });
+
+      if (result.type === 'ended') {
+        break; // video finished normally
+      }
+
+      if (result.type === 'stalled') {
+
+        console.log('Playback stalled. Reloading and resuming...');
+        recoveredFromStall = true;
+
+        const resumeTime = result.currentTime || 0;
+
+        let reloaded = false;
+
+        while (!reloaded) {
+          try {
+            await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 });
+            await page.waitForSelector('video', { timeout: 30000 });
+            reloaded = true;
+          } catch (err) {
+            console.log('Reload failed. Waiting for network...');
+            await new Promise(r => setTimeout(r, 5000));
+          }
+        }
+
+        await page.evaluate(async ({ time, rate }) => {
+          const v = document.querySelector('video');
+          if (!v) return;
+
+          if (v.readyState < 1) {
+            await new Promise(resolve =>
+              v.addEventListener('loadedmetadata', resolve, { once: true })
+            );
+          }
+
+          v.currentTime = time;
+          v.playbackRate = rate;
+          await v.play();
+
+        }, { time: resumeTime, rate: PLAYBACK_RATE });
+
+        console.log(`Resumed from ${resumeTime.toFixed(2)}s`);
+
+        continue; // go back into monitoring loop
+      }
+
+      throw new Error('Video element lost during playback.');
+
+    }
 
   } finally {
 
@@ -233,7 +324,7 @@ async function handleVideo(page, { filename, duration }) {
       await new Promise(r => recorder.on('exit', r));
     }
 
-    if (!validateRecording(outputFile, duration)) {
+    if (!validateRecording(outputFile, recoveredFromStall ? null : duration)) {
       if (fs.existsSync(outputFile)) fs.unlinkSync(outputFile);
       throw new Error('Recording validation failed.');
     }

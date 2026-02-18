@@ -94,7 +94,22 @@ async function main() {
 
   try {
 
-    await page.goto(startUrl, { waitUntil: 'networkidle' });
+    const lastCompleted = progressManager.getLastCompleted();
+
+    if (lastCompleted) {
+      console.log(`Resuming from last completed: ${lastCompleted}`);
+      await page.goto(lastCompleted, { waitUntil: 'networkidle' });
+
+      const { goToNextLesson } = require('./navigation');
+      const hasNext = await goToNextLesson(page);
+
+      if (!hasNext) {
+        console.log("Last lecture already completed. Nothing to resume.");
+        process.exit(0);
+      }
+    } else {
+      await page.goto(startUrl, { waitUntil: 'networkidle' });
+    }
 
     // Wait until either video OR login form appears
     await page.waitForFunction(() => {
