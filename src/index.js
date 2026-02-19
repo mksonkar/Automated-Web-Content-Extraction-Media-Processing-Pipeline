@@ -123,7 +123,7 @@ async function main() {
   page.setDefaultTimeout(0);
   page.setDefaultNavigationTimeout(0);
 
-  let virtualOutputName = null;
+  let virtualOutputName = "HEADLESS-2";
   try {
     const lastCompleted = progressManager.getLastCompleted();
 
@@ -164,34 +164,11 @@ async function main() {
       console.log("Login detected. Continuing batch...");
     }
 
-    // Now ensure window is fullscreen (after login if needed)
-    // await page.waitForSelector('body');
-    // await page.bringToFront();
-    //
-    // execSync('hyprctl dispatch fullscreen active');
-
-    // Find Chromium client address
-    // let chromiumAddress = null;
-    // try {
-    //   const output = execSync('hyprctl clients -j', { encoding: 'utf8' });
-    //   const clients = JSON.parse(output);
-    //   const chromium = clients.find(c =>
-    //     c.class === 'chromium' &&
-    //     c.title.includes('i-GATE')
-    //   );
-    //   if (chromium?.address) {
-    //     chromiumAddress = chromium.address;
-    //   }
-    // } catch (err) {
-    //   console.warn('Could not find Chromium address for workspace move:', err.message);
-    // }
-    // if (chromiumAddress) {
-    //   execSync(`hyprctl dispatch movetoworkspacesilent special,address:${chromiumAddress}`);
-    //   console.log('Moved Chromium to special:lecture workspace for background capture');
-    // }
-
-    const dummyWorkspace = "special:recording"; // Unused high number
+    // const dummyWorkspace = "special:recording"; // Unused high number
+    const dummyWorkspace = 10; // Unused high number
+    const realMonitor = "eDP-1"; // ← CHANGE THIS to your real monitor name (run `hyprctl monitors` to find it)
     let chromiumAddress = null;
+
     // Create headless virtual output and find its name reliably
     try {
       const monitorsRaw = execSync("hyprctl monitors -j", { encoding: "utf8" });
@@ -225,51 +202,12 @@ async function main() {
         throw new Error("No HEADLESS output found");
       }
 
-      execSync(
-        `hyprctl keyword monitor ${virtualOutputName},1920x1080@60,auto,1,bitdepth,8`,
-      );
-      console.log(`Configured ${virtualOutputName}`);
+      // execSync(
+      //   `hyprctl keyword monitor ${virtualOutputName},1920x1080@60,auto,1,bitdepth,8`,
+      // );
+      // console.log(`Configured ${virtualOutputName}`);
 
-      // Start wayvnc EARLY — before workspace assign or move
-      const vncProcess = spawn(
-        "wayvnc",
-        ["-o", virtualOutputName, "--no-auth"],
-        {
-          detached: true,
-          stdio: "ignore",
-        },
-      );
-      vncProcess.unref();
-      console.log(`wayvnc started EARLY on ${virtualOutputName}`);
-      await new Promise((r) => setTimeout(r, 1200)); // Give wayvnc time to attach
-
-      // Assign workspace after wayvnc is running (with retry)
-      let bindingSuccess = false;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          execSync(`hyprctl dispatch workspace ${dummyWorkspace}`);
-          await new Promise((r) => setTimeout(r, 600));
-
-          execSync(
-            `hyprctl keyword workspace ${dummyWorkspace},monitor:${virtualOutputName},default:true,persistent:true`,
-          );
-          await new Promise((r) => setTimeout(r, 400));
-
-          console.log(
-            `Assigned workspace ${dummyWorkspace} to ${virtualOutputName} (attempt ${attempt + 1})`,
-          );
-          bindingSuccess = true;
-          break;
-        } catch (bindErr) {
-          console.warn(
-            `Binding attempt ${attempt + 1} failed: ${bindErr.message}`,
-          );
-        }
-      }
-      if (!bindingSuccess)
-        console.error("Workspace binding failed after retries");
-
-      // Find address
+      // Find Chromium address
       try {
         const output = execSync("hyprctl clients -j", { encoding: "utf8" });
         const clients = JSON.parse(output);
@@ -288,28 +226,55 @@ async function main() {
         );
         await new Promise((r) => setTimeout(r, 1500));
 
-        // Fallback direct move
-        execSync(
-          `hyprctl dispatch movewindow monitor ${virtualOutputName},address:${chromiumAddress}`,
-        );
-        await new Promise((r) => setTimeout(r, 800));
-
-        console.log(
-          `Moved Chromium to ${virtualOutputName} on workspace ${dummyWorkspace}`,
-        );
+        console.log(`Moved Chromium to workspace ${dummyWorkspace}`);
       } else {
         console.warn("No Chromium address found — skipping move");
       }
-    } catch (err) {
-      console.error("Failed to create/configure headless:", err.message);
-    }
+      // ----------------------------------------------------------------------------------
 
-    // Fullscreen AFTER move (optional, but try without if snap-back)
-    if (chromiumAddress) {
-      execSync(`hyprctl dispatch fullscreen 1,address:${chromiumAddress}`);
+      // Optional: Make sure wayvnc is not already running from previous run
+      execSync("pkill -f wayvnc || true");
+
+      // Start wayvnc EARLY — before workspace assign or move
+      const vncProcess = spawn(
+        "wayvnc",
+        ["-o", virtualOutputName, "--no-auth"],
+        {
+          detached: true,
+          stdio: "ignore",
+        },
+      );
+      vncProcess.unref();
+      console.log(`wayvnc started EARLY on ${virtualOutputName}`);
+      await new Promise((r) => setTimeout(r, 1000)); // Give wayvnc time to attach
+      // Move the entire workspace to the headless monitor (repo-style)
+      execSync(
+        `hyprctl dispatch moveworkspacetomonitor ${dummyWorkspace} ${virtualOutputName}`,
+      );
       await new Promise((r) => setTimeout(r, 500));
-      console.log("Fullscreened Chromium on headless");
+
+      // Activate the workspace briefly to commit the binding
+      execSync(`hyprctl dispatch workspace ${dummyWorkspace}`);
+      execSync(`hyprctl dispatch fullscreen 3`);
+
+      // Optional: Fullscreen Chromium if needed (after workspace move)
+      // if (chromiumAddress) {
+      // execSync(`hyprctl dispatch fullscreen 1,address:${chromiumAddress}`);
+      //   await new Promise((r) => setTimeout(r, 500));
+      //   console.log("Fullscreen applied to Chromium");
+      // }
+
+      await new Promise((r) => setTimeout(r, 300));
+
+      console.log(`Moved workspace ${dummyWorkspace} to ${virtualOutputName}`);
+
+      // Return focus to your real monitor (prevents getting stuck)
+      execSync(`hyprctl dispatch focusmonitor ${realMonitor}`);
+      console.log(`Focus returned to ${realMonitor}`);
+    } catch (err) {
+      console.error("Headless setup failed:", err.message);
     }
+    // -------------------------------------------------------------------------------
 
     await page.waitForTimeout(500);
 
