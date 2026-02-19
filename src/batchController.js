@@ -87,7 +87,7 @@ async function resolveBatchFolder(page, playbackEngine) {
   return fullPath;
 }
 
-async function runBatch(page, progressManager, playbackEngine) {
+async function runBatch(page, progressManager, playbackEngine, obs) {
 
   const batchFolder = await resolveBatchFolder(page, playbackEngine);
 
@@ -115,7 +115,7 @@ async function runBatch(page, progressManager, playbackEngine) {
     ) {
       console.log(`Skipping valid existing file → ${filename}`);
     } else {
-      await playbackEngine.handleVideo(page, {
+      await playbackEngine.handleVideo(page, obs, {
         filename: outputPath,
         duration: metadata.duration
       });
