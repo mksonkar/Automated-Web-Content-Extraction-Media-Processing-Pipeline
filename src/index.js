@@ -19,6 +19,11 @@ const { runBatch } = require("./batchController");
 
 const LOCK_FILE = path.join(__dirname, "batch.lock");
 
+const REAL_MONITOR = "eDP-1"; // ← CHANGE THIS to your real monitor name (run `hyprctl monitors` to find it)
+const VIRTUAL_MONITOR = "HEADLESS-2";
+const VIRTUAL_WORKSPACE = 10; // Unused high number
+// const VIRTUAL_WORKSPACE = "special:recording"; // Unused high number
+
 if (!process.argv.includes("--test")) {
   if (fs.existsSync(LOCK_FILE)) {
     console.error("Another instance appears to be running. Exiting.");
@@ -102,17 +107,24 @@ async function main() {
       "--ozone-platform-hint=wayland",
       "--autoplay-policy=no-user-gesture-required",
       "--disable-blink-features=AutomationControlled",
-      "--disable-session-crashed-bubble",
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-session-crashed-bubble", // Hides the bubble in many cases
       "--hide-crash-restore-bubble", // Chrome 113+ specific flag
       "--noerrdialogs", // Suppresses error dialogs in general
       "--disable-infobars", // Hides top infobars/popups
+      "--enable-features=VaapiVideoDecodeLinuxGL,VaapiVideoEncoder,VaapiOnNvidiaGPUs,Vulkan,WebRTCPipeWireCapturer",
+      "--use-gl=angle", // Use ANGLE for Vulkan/GL
+      "--ignore-gpu-blocklist", // Bypass blocklist for NVIDIA
+      "--enable-zero-copy", // Better zero-copy decode
+      "--disable-gpu-driver-bug-workarounds", // Ignore buggy checks
     ],
     env: {
       ...process.env, // preserve all other env vars
       PULSE_SINK: "rec_sink", // ← this is what Chromium sees
+      __NV_PRIME_RENDER_OFFLOAD: "1", // Offload to NVIDIA
+      __GLX_VENDOR_LIBRARY_NAME: "nvidia", // Use NVIDIA GLX
+      GBM_BACKEND: "nvidia-drm", // GBM backend
     },
   });
 
@@ -123,7 +135,6 @@ async function main() {
   page.setDefaultTimeout(0);
   page.setDefaultNavigationTimeout(0);
 
-  let virtualOutputName = "HEADLESS-2";
   try {
     const lastCompleted = progressManager.getLastCompleted();
 
@@ -164,23 +175,20 @@ async function main() {
       console.log("Login detected. Continuing batch...");
     }
 
-    // const dummyWorkspace = "special:recording"; // Unused high number
-    const dummyWorkspace = 10; // Unused high number
-    const realMonitor = "eDP-1"; // ← CHANGE THIS to your real monitor name (run `hyprctl monitors` to find it)
     let chromiumAddress = null;
 
     // Create headless virtual output and find its name reliably
     try {
       const monitorsRaw = execSync("hyprctl monitors -j", { encoding: "utf8" });
       const monitors = JSON.parse(monitorsRaw);
-      const headlessExists = monitors.some((m) =>
-        m.name.startsWith("HEADLESS-"),
-      );
+      const headlessExists = monitors.some((m) => m.name === VIRTUAL_MONITOR);
       if (!headlessExists) {
-        execSync("hyprctl output create headless");
-        console.log("Created new headless output");
+        execSync(`hyprctl output create headless ${VIRTUAL_MONITOR}`);
+        console.log(
+          `HEADLESS monitor not active. Created new headless output ${VIRTUAL_MONITOR}`,
+        );
       } else {
-        console.log("Existing headless output detected");
+        console.log(`Existing headless output detected: ${VIRTUAL_MONITOR}`);
       }
 
       await new Promise((r) => setTimeout(r, 800)); // Wait for registration
@@ -189,23 +197,18 @@ async function main() {
         encoding: "utf8",
       });
       const updatedMonitors = JSON.parse(updatedMonitorsRaw);
-      const headlessMonitors = updatedMonitors
-        .filter((m) => m.name.startsWith("HEADLESS-"))
-        .sort(
-          (a, b) =>
-            parseInt(b.name.split("-")[1]) - parseInt(a.name.split("-")[1]),
-        );
+      const headlessMonitors = updatedMonitors.find(
+        (m) => m.name === VIRTUAL_MONITOR,
+      );
 
-      if (headlessMonitors.length > 0) {
-        virtualOutputName = headlessMonitors[0].name;
-      } else {
-        throw new Error("No HEADLESS output found");
+      if (!headlessMonitors) {
+        throw new Error(`HEADLESS-2 not found after creation attempt`);
       }
 
-      // execSync(
-      //   `hyprctl keyword monitor ${virtualOutputName},1920x1080@60,auto,1,bitdepth,8`,
-      // );
-      // console.log(`Configured ${virtualOutputName}`);
+      execSync(
+        `hyprctl keyword monitor ${VIRTUAL_MONITOR},1920x1080@60,auto,1,bitdepth,8`,
+      );
+      console.log(`Configured ${VIRTUAL_MONITOR} to 1920x1080@60, bitdepth 8`);
 
       // Find Chromium address
       try {
@@ -222,39 +225,36 @@ async function main() {
       if (chromiumAddress) {
         // Move silently
         execSync(
-          `hyprctl dispatch movetoworkspacesilent ${dummyWorkspace},address:${chromiumAddress}`,
+          `hyprctl dispatch movetoworkspacesilent ${VIRTUAL_WORKSPACE},address:${chromiumAddress}`,
         );
         await new Promise((r) => setTimeout(r, 1500));
 
-        console.log(`Moved Chromium to workspace ${dummyWorkspace}`);
+        console.log(`Moved Chromium to workspace ${VIRTUAL_WORKSPACE}`);
       } else {
         console.warn("No Chromium address found — skipping move");
       }
       // ----------------------------------------------------------------------------------
 
       // Optional: Make sure wayvnc is not already running from previous run
-      execSync("pkill -f wayvnc || true");
+      // execSync("pkill -f wayvnc || true");
 
       // Start wayvnc EARLY — before workspace assign or move
-      const vncProcess = spawn(
-        "wayvnc",
-        ["-o", virtualOutputName, "--no-auth"],
-        {
-          detached: true,
-          stdio: "ignore",
-        },
-      );
+      const vncProcess = spawn("wayvnc", ["-o", VIRTUAL_MONITOR, "--no-auth"], {
+        detached: true,
+        stdio: "ignore",
+      });
       vncProcess.unref();
-      console.log(`wayvnc started EARLY on ${virtualOutputName}`);
+      console.log(`wayvnc started EARLY on ${VIRTUAL_MONITOR}`);
+
       await new Promise((r) => setTimeout(r, 1000)); // Give wayvnc time to attach
       // Move the entire workspace to the headless monitor (repo-style)
       execSync(
-        `hyprctl dispatch moveworkspacetomonitor ${dummyWorkspace} ${virtualOutputName}`,
+        `hyprctl dispatch moveworkspacetomonitor ${VIRTUAL_WORKSPACE} ${VIRTUAL_MONITOR}`,
       );
       await new Promise((r) => setTimeout(r, 500));
 
       // Activate the workspace briefly to commit the binding
-      execSync(`hyprctl dispatch workspace ${dummyWorkspace}`);
+      execSync(`hyprctl dispatch workspace ${VIRTUAL_WORKSPACE}`);
       execSync(`hyprctl dispatch fullscreen 3`);
 
       // Optional: Fullscreen Chromium if needed (after workspace move)
@@ -266,11 +266,11 @@ async function main() {
 
       await new Promise((r) => setTimeout(r, 300));
 
-      console.log(`Moved workspace ${dummyWorkspace} to ${virtualOutputName}`);
+      console.log(`Moved workspace ${VIRTUAL_WORKSPACE} to ${VIRTUAL_MONITOR}`);
 
       // Return focus to your real monitor (prevents getting stuck)
-      execSync(`hyprctl dispatch focusmonitor ${realMonitor}`);
-      console.log(`Focus returned to ${realMonitor}`);
+      execSync(`hyprctl dispatch focusmonitor ${REAL_MONITOR}`);
+      console.log(`Focus returned to ${REAL_MONITOR}`);
     } catch (err) {
       console.error("Headless setup failed:", err.message);
     }
@@ -292,6 +292,19 @@ async function main() {
 
     // const courseId = courseIdMatch[1];
 
+    try {
+      // Temporarily stop hypridle to prevent locking/DPMS off
+      execSync("pkill -x hypridle || true");
+      execSync(
+        'notify-send "igate-recorder" "Idle lock/DPMS disabled during batch"',
+      );
+      console.log(
+        "hypridle stopped (idle lock/DPMS inhibited during recording)",
+      );
+    } catch (err) {
+      console.warn("Failed to stop hypridle:", err.message);
+    }
+
     await runBatch(
       page,
       progressManager,
@@ -302,11 +315,18 @@ async function main() {
   } catch (err) {
     console.error("Fatal error:", err);
   } finally {
-    if (virtualOutputName) {
-      execSync(`hyprctl output destroy ${virtualOutputName}`);
-      console.log(`Destroyed ${virtualOutputName}`);
+    if (VIRTUAL_MONITOR) {
+      execSync(`hyprctl output destroy ${VIRTUAL_MONITOR}`);
+      console.log(`Destroyed ${VIRTUAL_MONITOR}`);
     }
     execSync("pkill wayvnc || true");
+    try {
+      // Restart hypridle
+      execSync("uwsm-app -- hypridle >/dev/null 2>&1 &");
+      console.log("hypridle restarted (idle lock/DPMS re-enabled)");
+    } catch (err) {
+      console.warn("Failed to restart hypridle:", err.message);
+    }
 
     if (!isTestMode) {
       await browserContext.close();
