@@ -1,10 +1,10 @@
 // src/batchController.js
 
-const fs = require('fs');
-const path = require('path');
+const fs = require("fs");
+const path = require("path");
 
-const { goToNextLesson } = require('./navigation');
-const RECORDINGS_ROOT = path.join(process.cwd(), 'recordings');
+const { goToNextLesson } = require("./navigation");
+const RECORDINGS_ROOT = path.join(process.cwd(), "recordings");
 
 function ensureDir(dirPath) {
   if (!fs.existsSync(dirPath)) {
@@ -12,37 +12,55 @@ function ensureDir(dirPath) {
   }
 }
 
+// function countExistingVideos(folder) {
+//   if (!fs.existsSync(folder)) return 0;
+//
+//   return fs.readdirSync(folder).filter((f) => f.endsWith(".mp4")).length;
+// }
 function countExistingVideos(folder) {
   if (!fs.existsSync(folder)) return 0;
 
-  return fs.readdirSync(folder)
-    .filter(f => f.endsWith('.mp4'))
-    .length;
+  const files = fs.readdirSync(folder);
+
+  // Count files that start with a number followed by " - " and end with .mp4 or .mkv
+  const videoFiles = files.filter((f) => {
+    const lower = f.toLowerCase();
+    return (
+      /^\d{1,3}\s*-\s/.test(f) && // starts with "01 - ", "1 - ", "001 - ", etc.
+      (lower.endsWith(".mp4") || lower.endsWith(".mkv"))
+    );
+  });
+
+  // Optional: log them for debugging
+  // console.log('Detected videos:', videoFiles);
+
+  return videoFiles.length;
 }
 
 function pad(num) {
-  return String(num).padStart(2, '0');
+  return String(num).padStart(2, "0");
 }
 
 async function resolveBatchFolder(page, playbackEngine) {
   const meta = await playbackEngine.fetchLessonMetadata(page);
 
   const chapterInfo = await page.evaluate(async () => {
-    const contentId = window.location.pathname.match(/\/contents\/(\d+)\//)?.[1];
+    const contentId =
+      window.location.pathname.match(/\/contents\/(\d+)\//)?.[1];
     if (!contentId) return null;
 
     const csrf = document.cookie
-      .split('; ')
-      .find(r => r.startsWith('csrftoken='))
-      ?.split('=')[1];
+      .split("; ")
+      .find((r) => r.startsWith("csrftoken="))
+      ?.split("=")[1];
 
     const res = await fetch(`/api/v2.3/contents/${contentId}/attempts/`, {
-      method: 'POST',
+      method: "POST",
       headers: {
-        'Content-Type': 'application/json',
-        'X-CSRFToken': csrf
+        "Content-Type": "application/json",
+        "X-CSRFToken": csrf,
       },
-      credentials: 'include'
+      credentials: "include",
     });
 
     if (!res.ok) return null;
@@ -52,7 +70,7 @@ async function resolveBatchFolder(page, playbackEngine) {
   });
 
   if (!chapterInfo) {
-    throw new Error('Failed to resolve batch folder.');
+    throw new Error("Failed to resolve batch folder.");
   }
 
   let chapterUrl = chapterInfo;
@@ -60,7 +78,7 @@ async function resolveBatchFolder(page, playbackEngine) {
 
   while (chapterUrl) {
     const result = await page.evaluate(async (url) => {
-      const res = await fetch(url, { credentials: 'include' });
+      const res = await fetch(url, { credentials: "include" });
       if (!res.ok) return null;
       return await res.json();
     }, chapterUrl);
@@ -76,7 +94,7 @@ async function resolveBatchFolder(page, playbackEngine) {
   }
 
   if (!batch?.name) {
-    throw new Error('Could not determine batch name.');
+    throw new Error("Could not determine batch name.");
   }
 
   const folderName = playbackEngine.sanitizeFilename(batch.name);
@@ -88,13 +106,11 @@ async function resolveBatchFolder(page, playbackEngine) {
 }
 
 async function runBatch(page, progressManager, playbackEngine, obs) {
-
   const batchFolder = await resolveBatchFolder(page, playbackEngine);
 
   console.log(`\nBatch Folder: ${batchFolder}`);
 
   while (true) {
-
     const currentUrl = page.url();
 
     console.log(`\n=== Recording: ${currentUrl} ===`);
@@ -105,21 +121,26 @@ async function runBatch(page, progressManager, playbackEngine, obs) {
     const padded = pad(index);
 
     const safeTitle = playbackEngine.sanitizeFilename(metadata.title);
-    const filename = `${padded} - ${safeTitle}.mp4`;
+    const filename = `${padded} - ${safeTitle}.mkv`;
 
     const outputPath = path.join(batchFolder, filename);
 
-    if (
-      fs.existsSync(outputPath) &&
-      playbackEngine.validateRecording(outputPath, metadata.duration)
-    ) {
-      console.log(`Skipping valid existing file → ${filename}`);
-    } else {
-      await playbackEngine.handleVideo(page, obs, {
-        filename: outputPath,
-        duration: metadata.duration
-      });
-    }
+    // if (
+    //   fs.existsSync(outputPath) &&
+    //   playbackEngine.validateRecording(outputPath, metadata.duration)
+    // ) {
+    //   console.log(`Skipping valid existing file → ${filename}`);
+    // } else {
+    //   await playbackEngine.handleVideo(page, obs, {
+    //     filename: outputPath,
+    //     duration: metadata.duration,
+    //   });
+    // }
+
+    await playbackEngine.handleVideo(page, obs, {
+      filename: outputPath,
+      duration: metadata.duration,
+    });
 
     progressManager.markCompleted(currentUrl);
 
@@ -133,5 +154,5 @@ async function runBatch(page, progressManager, playbackEngine, obs) {
 }
 
 module.exports = {
-  runBatch
+  runBatch,
 };

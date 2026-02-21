@@ -1,17 +1,18 @@
 // src/playbackEngine.js
 
-const { spawn, execSync } = require('child_process');
-const { OBSWebSocket } = require('obs-websocket-js');
-const fs = require('fs');
-const path = require('path');
+const { spawn, execSync } = require("child_process");
+const { OBSWebSocket } = require("obs-websocket-js");
+const fs = require("fs");
+const path = require("path");
 
-process.env.PULSE_SINK = 'rec_sink';
+process.env.PULSE_SINK = "rec_sink";
 
 /*
   Set to 2.0 for real recording.
   Keep 4.0 for fast testing.
 */
-const PLAYBACK_RATE = 1.75;
+const PLAYBACK_RATE = 1.75; //dmbs
+// const PLAYBACK_RATE = 2; //siddharth sir
 
 /* ============================================================
    Utilities
@@ -19,8 +20,8 @@ const PLAYBACK_RATE = 1.75;
 
 function sanitizeFilename(name) {
   return name
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
-    .replace(/\s+/g, ' ')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, "")
+    .replace(/\s+/g, " ")
     .trim();
 }
 
@@ -74,27 +75,27 @@ async function fetchLessonMetadata(page) {
   const contentId = extractContentId(url);
 
   if (!contentId) {
-    throw new Error('Failed to extract content ID from URL.');
+    throw new Error("Failed to extract content ID from URL.");
   }
 
   const response = await page.evaluate(async (cid) => {
     const csrf = document.cookie
-      .split('; ')
-      .find(r => r.startsWith('csrftoken='))
-      ?.split('=')[1];
+      .split("; ")
+      .find((r) => r.startsWith("csrftoken="))
+      ?.split("=")[1];
 
     const res = await fetch(`/api/v2.3/contents/${cid}/attempts/`, {
-      method: 'POST',
+      method: "POST",
       headers: {
-        'Content-Type': 'application/json',
-        'X-CSRFToken': csrf
+        "Content-Type": "application/json",
+        "X-CSRFToken": csrf,
       },
-      credentials: 'include'
+      credentials: "include",
     });
 
     return {
       status: res.status,
-      data: await res.json()
+      data: await res.json(),
     };
   }, contentId);
 
@@ -105,12 +106,12 @@ async function fetchLessonMetadata(page) {
   const video = response.data.video?.video_content;
 
   if (!video) {
-    throw new Error('Invalid attempts API structure.');
+    throw new Error("Invalid attempts API structure.");
   }
 
   return {
     title: video.title,
-    duration: video.duration
+    duration: video.duration,
   };
 }
 
@@ -119,36 +120,46 @@ async function fetchLessonMetadata(page) {
 ============================================================ */
 
 function validateRecording(filePath, expectedDuration) {
-
-  if (!fs.existsSync(filePath)) return false;
-
-  const stats = fs.statSync(filePath);
-  if (stats.size < 1_000_000) return false;
+  if (!fs.existsSync(filePath)) {
+    console.error(`Validation failed: File ${filePath} does not exist.`);
+    return false;
+  }
 
   try {
-    const output = execSync(
-      `ffprobe -v error -print_format json -show_streams -show_format "${filePath}"`,
-      { encoding: 'utf8' }
-    );
-
-    const data = JSON.parse(output);
-
-    const duration = parseFloat(data.format.duration || 0);
-
-    const hasVideo = data.streams.some(s => s.codec_type === 'video');
-    const hasAudio = data.streams.some(s => s.codec_type === 'audio');
-
-    if (!hasVideo || !hasAudio) return false;
-
-    if (expectedDuration) {
-      const tolerance = 0.95;
-      const minExpected = (expectedDuration / PLAYBACK_RATE) * tolerance;
-      if (duration < minExpected) return false;
+    const stats = fs.statSync(filePath);
+    if (stats.size < 100 * 1024) {
+      // Skip very small files (<100 KB)
+      console.error(
+        `Validation failed: File ${filePath} is too small (${stats.size} bytes).`,
+      );
+      return false;
     }
 
-    return true;
+    const ffprobeCmd = `ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${filePath}"`;
+    const rawDuration = execSync(ffprobeCmd, { encoding: "utf8" }).trim();
 
-  } catch {
+    const actualDuration = parseFloat(rawDuration);
+    if (isNaN(actualDuration)) {
+      console.error(
+        `Validation failed: Could not parse duration from ${filePath}.`,
+      );
+      return false;
+    }
+
+    // Tolerance: 10% variance + 10 seconds buffer for start/stop delays and playback rate
+    const minDuration = expectedDuration * (1 / PLAYBACK_RATE) * 0.9 - 10;
+    const maxDuration = expectedDuration * (1 / PLAYBACK_RATE) * 1.1 + 10;
+
+    const isValid =
+      actualDuration >= minDuration && actualDuration <= maxDuration;
+
+    console.log(
+      `Validation: Expected ~${Math.floor(expectedDuration / PLAYBACK_RATE)}s (adjusted for rate ${PLAYBACK_RATE}), Actual ${actualDuration}s. Valid: ${isValid}`,
+    );
+
+    return isValid;
+  } catch (err) {
+    console.error(`Validation error for ${filePath}: ${err.message}`);
     return false;
   }
 }
@@ -158,7 +169,7 @@ function validateRecording(filePath, expectedDuration) {
 ============================================================ */
 
 async function handleVideo(page, obs, { filename, duration }) {
-  const tempFile = '/tmp/obs-recording.mp4';  // Fixed temp path; adjust if needed
+  const tempFile = "/tmp/obs-recording.mkv"; // Fixed temp path; adjust if needed
   const outputFile = filename;
 
   console.log(`Recording → ${filename}`);
@@ -167,23 +178,23 @@ async function handleVideo(page, obs, { filename, duration }) {
 
   try {
     // Ensure video exists
-    await page.waitForSelector('video', { timeout: 30000 });
+    await page.waitForSelector("video", { timeout: 30000 });
 
     // DRM gesture
-    const playButton = await page.$('.vjs-big-play-button');
+    const playButton = await page.$(".vjs-big-play-button");
     if (playButton) {
       await playButton.click();
     }
 
     // Prepare video + lock quality
     await page.evaluate(async (rate) => {
-      const v = document.querySelector('video');
+      const v = document.querySelector("video");
       if (!v) return;
 
       // Wait for metadata
       if (v.readyState < 1) {
-        await new Promise(resolve =>
-          v.addEventListener('loadedmetadata', resolve, { once: true })
+        await new Promise((resolve) =>
+          v.addEventListener("loadedmetadata", resolve, { once: true }),
         );
       }
 
@@ -192,7 +203,7 @@ async function handleVideo(page, obs, { filename, duration }) {
       while (Date.now() - start < 1500) {
         v.pause();
         v.currentTime = 0;
-        await new Promise(r => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 100));
       }
 
       const lockQuality = () => {
@@ -221,7 +232,7 @@ async function handleVideo(page, obs, { filename, duration }) {
               }
             }
           }
-        } catch { }
+        } catch {}
       };
 
       lockQuality();
@@ -229,42 +240,48 @@ async function handleVideo(page, obs, { filename, duration }) {
 
       v.playbackRate = rate;
       await v.play();
-
     }, PLAYBACK_RATE);
 
     // Video fullscreen (native + fallback to Video.js button)
     await page.evaluate(() => {
-      const videoContainer = document.querySelector('.video-js') || document.querySelector('video')?.parentElement;
+      const videoContainer =
+        document.querySelector(".video-js") ||
+        document.querySelector("video")?.parentElement;
       if (!videoContainer) return;
 
       // Try native fullscreen first (best)
-      const fsMethod = videoContainer.requestFullscreen ||
+      const fsMethod =
+        videoContainer.requestFullscreen ||
         videoContainer.webkitRequestFullscreen ||
         videoContainer.mozRequestFullScreen ||
         videoContainer.msRequestFullscreen;
 
       if (fsMethod && !document.fullscreenElement) {
-        fsMethod.call(videoContainer).catch(err => console.warn('Native fullscreen failed:', err));
+        fsMethod
+          .call(videoContainer)
+          .catch((err) => console.warn("Native fullscreen failed:", err));
         // Focus video after
         setTimeout(() => {
-          const video = document.querySelector('video');
+          const video = document.querySelector("video");
           if (video) video.focus();
         }, 100);
         return;
       }
 
       // Fallback: Video.js button
-      const fsButton = document.querySelector('.vjs-fullscreen-control');
+      const fsButton = document.querySelector(".vjs-fullscreen-control");
       if (fsButton) {
         fsButton.click();
       }
     });
 
     // Wait for fullscreen to activate
-    await page.waitForFunction(() => document.fullscreenElement, { timeout: 5000 }).catch(() => {
-      console.warn('Fullscreen activation timeout — continuing anyway');
-    });
-    await page.waitForTimeout(300);  // Small grace period
+    await page
+      .waitForFunction(() => document.fullscreenElement, { timeout: 5000 })
+      .catch(() => {
+        console.warn("Fullscreen activation timeout — continuing anyway");
+      });
+    await page.waitForTimeout(300); // Small grace period
 
     // Remove old file if exists
     if (fs.existsSync(outputFile)) {
@@ -278,9 +295,8 @@ async function handleVideo(page, obs, { filename, duration }) {
     while (true) {
       const result = await page.evaluate(() => {
         return new Promise((resolve) => {
-
-          const v = document.querySelector('video');
-          if (!v) return resolve({ type: 'error' });
+          const v = document.querySelector("video");
+          if (!v) return resolve({ type: "error" });
 
           let lastTime = v.currentTime;
           let stalledFor = 0;
@@ -289,10 +305,9 @@ async function handleVideo(page, obs, { filename, duration }) {
           const MAX_STALL = 15000;
 
           const interval = setInterval(() => {
-
             if (v.ended || v.currentTime >= v.duration - 0.5) {
               clearInterval(interval);
-              resolve({ type: 'ended' });
+              resolve({ type: "ended" });
               return;
             }
 
@@ -306,23 +321,20 @@ async function handleVideo(page, obs, { filename, duration }) {
             if (stalledFor >= MAX_STALL) {
               clearInterval(interval);
               resolve({
-                type: 'stalled',
-                currentTime: v.currentTime
+                type: "stalled",
+                currentTime: v.currentTime,
               });
             }
-
           }, CHECK_INTERVAL);
-
         });
       });
 
-      if (result.type === 'ended') {
+      if (result.type === "ended") {
         break; // video finished normally
       }
 
-      if (result.type === 'stalled') {
-
-        console.log('Playback stalled. Pausing OBS, reloading and resuming...');
+      if (result.type === "stalled") {
+        console.log("Playback stalled. Pausing OBS, reloading and resuming...");
         recoveredFromStall = true;
 
         await pauseOBSRecording(obs);
@@ -332,30 +344,35 @@ async function handleVideo(page, obs, { filename, duration }) {
         let reloaded = false;
         while (!reloaded) {
           try {
-            await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 });
-            await page.waitForSelector('video', { timeout: 30000 });
+            await page.reload({
+              waitUntil: "domcontentloaded",
+              timeout: 15000,
+            });
+            await page.waitForSelector("video", { timeout: 30000 });
             reloaded = true;
           } catch (err) {
-            console.log('Reload failed. Waiting for network...');
-            await new Promise(r => setTimeout(r, 5000));
+            console.log("Reload failed. Waiting for network...");
+            await new Promise((r) => setTimeout(r, 5000));
           }
         }
 
-        await page.evaluate(async ({ time, rate }) => {
-          const v = document.querySelector('video');
-          if (!v) return;
-
-          if (v.readyState < 1) {
-            await new Promise(resolve =>
-              v.addEventListener('loadedmetadata', resolve, { once: true })
-            );
-          }
-
-          v.currentTime = time;
-          v.playbackRate = rate;
-          await v.play();
-
-        }, { time: resumeTime, rate: PLAYBACK_RATE });
+        // await page.evaluate(
+        //   async ({ time, rate }) => {
+        //     const v = document.querySelector("video");
+        //     if (!v) return;
+        //
+        //     if (v.readyState < 1) {
+        //       await new Promise((resolve) =>
+        //         v.addEventListener("loadedmetadata", resolve, { once: true }),
+        //       );
+        //     }
+        //
+        //     v.currentTime = time;
+        //     v.playbackRate = rate;
+        //     await v.play();
+        //   },
+        //   { time: resumeTime, rate: PLAYBACK_RATE },
+        // );
 
         await resumeOBSRecording(obs);
 
@@ -363,9 +380,8 @@ async function handleVideo(page, obs, { filename, duration }) {
         continue; // go back into monitoring loop
       }
 
-      throw new Error('Video element lost during playback.');
+      throw new Error("Video element lost during playback.");
     }
-
   } finally {
     // Stop OBS
     const finalPath = await stopOBSRecording(obs, tempFile);
@@ -375,10 +391,13 @@ async function handleVideo(page, obs, { filename, duration }) {
       fs.renameSync(finalPath, outputFile);
     }
 
-    if (!validateRecording(outputFile, recoveredFromStall ? null : duration)) {
-      if (fs.existsSync(outputFile)) fs.unlinkSync(outputFile);
-      throw new Error('Recording validation failed.');
-    }
+    // if (!validateRecording(finalPath, recoveredFromStall ? null : duration)) {
+    //   fs.renameSync(finalPath, filename.replace(".mkv", "-INVALID.mkv"));
+    //   console.warn(
+    //     `Recording validation failed, but kept as ${filename.replace(".mkv", "-INVALID.mkv")}`,
+    //   );
+    //   throw new Error("Recording validation failed — check file.");
+    // }
 
     console.log(`Saved → ${outputFile}`);
   }
@@ -389,27 +408,35 @@ async function ensureOBSConnected(obs, maxRetries = 5) {
   while (attempts < maxRetries) {
     try {
       // Simple health check
-      await obs.call('GetVersion');
-      console.log('OBS connection healthy');
+      await obs.call("GetVersion");
+      console.log("OBS connection healthy");
       return;
     } catch (err) {
       attempts++;
-      console.log(`OBS connection check failed (attempt ${attempts}/${maxRetries}): ${err.message} (code: ${err.code})`);
+      console.log(
+        `OBS connection check failed (attempt ${attempts}/${maxRetries}): ${err.message} (code: ${err.code})`,
+      );
 
-      if (err.code === 1006 || err.code === 'ECONNRESET' || err.message.includes('Not connected')) {
+      if (
+        err.code === 1006 ||
+        err.code === "ECONNRESET" ||
+        err.message.includes("Not connected")
+      ) {
         try {
-          console.log('Reconnecting to OBS...');
-          await obs.connect('ws://127.0.0.1:4455', 'secretpass', { rpcVersion: 1 });
-          console.log('Reconnect successful');
+          console.log("Reconnecting to OBS...");
+          await obs.connect("ws://127.0.0.1:4455", "secretpass", {
+            rpcVersion: 1,
+          });
+          console.log("Reconnect successful");
           return;
         } catch (reconnectErr) {
-          console.warn('Reconnect failed:', reconnectErr.message);
+          console.warn("Reconnect failed:", reconnectErr.message);
         }
       } else {
         throw err; // Non-recoverable error
       }
 
-      await new Promise(r => setTimeout(r, 1000)); // Backoff
+      await new Promise((r) => setTimeout(r, 1000)); // Backoff
     }
   }
 
@@ -419,32 +446,40 @@ async function ensureOBSConnected(obs, maxRetries = 5) {
 async function connectToOBS() {
   const obs = new OBSWebSocket();
   try {
-    const { obsWebSocketVersion, negotiatedRpcVersion } = await obs.connect('ws://127.0.0.1:4455', '123456', { rpcVersion: 1 });  // Replace 'secretpass' with your OBS password
-    console.log(`Connected to OBS v${obsWebSocketVersion} (RPC v${negotiatedRpcVersion})`);
+    const { obsWebSocketVersion, negotiatedRpcVersion } = await obs.connect(
+      "ws://127.0.0.1:4455",
+      "123456",
+      { rpcVersion: 1 },
+    ); // Replace 'secretpass' with your OBS password
+    console.log(
+      `Connected to OBS v${obsWebSocketVersion} (RPC v${negotiatedRpcVersion})`,
+    );
     // Keep-alive ping every 30 seconds
     keepAliveInterval = setInterval(async () => {
       try {
-        await obs.call('GetVersion');
+        await obs.call("GetVersion");
       } catch (err) {
-        console.warn('Keep-alive failed → attempting reconnect');
+        console.warn("Keep-alive failed → attempting reconnect");
         try {
-          await obs.connect('ws://127.0.0.1:4455', '123456', { rpcVersion: 1 });
-          console.log('Reconnected successfully');
+          await obs.connect("ws://127.0.0.1:4455", "123456", { rpcVersion: 1 });
+          console.log("Reconnected successfully");
         } catch (reErr) {
-          console.error('Reconnect failed:', reErr.message);
+          console.error("Reconnect failed:", reErr.message);
         }
       }
     }, 30000);
 
     return obs;
   } catch (err) {
-    console.error('OBS connection failed:', err);
+    console.error("OBS connection failed:", err);
     if (err.code === 1006) {
-      console.error('→ OBS is not running, or WebSocket server is disabled.');
-    } else if (err.code === 4009 || err.message.includes('authentication')) {
-      console.error('→ Wrong password or auth disabled in OBS.');
-    } else if (err.message.includes('rpcVersion')) {
-      console.error('→ Protocol mismatch. Ensure OBS WebSocket is v5+ and rpcVersion:1 is set.');
+      console.error("→ OBS is not running, or WebSocket server is disabled.");
+    } else if (err.code === 4009 || err.message.includes("authentication")) {
+      console.error("→ Wrong password or auth disabled in OBS.");
+    } else if (err.message.includes("rpcVersion")) {
+      console.error(
+        "→ Protocol mismatch. Ensure OBS WebSocket is v5+ and rpcVersion:1 is set.",
+      );
     }
     throw err;
   }
@@ -454,16 +489,24 @@ async function startOBSRecording(obs, tempFile) {
   await ensureOBSConnected(obs);
   try {
     // Set temp output path (override OBS settings temporarily)
-    await obs.call('SetProfileParameter', { parameterCategory: 'Output', parameterName: 'RecFilePath', parameterValue: path.dirname(tempFile) });
-    await obs.call('SetProfileParameter', { parameterCategory: 'Output', parameterName: 'FilenameFormatting', parameterValue: path.basename(tempFile).replace('.mp4', '') });
+    await obs.call("SetProfileParameter", {
+      parameterCategory: "Output",
+      parameterName: "RecFilePath",
+      parameterValue: path.dirname(tempFile),
+    });
+    await obs.call("SetProfileParameter", {
+      parameterCategory: "Output",
+      parameterName: "FilenameFormatting",
+      parameterValue: path.basename(tempFile).replace(/\.(mp4|mkv)$/, ""),
+    });
 
     // Ensure scene is set
-    await obs.call('SetCurrentProgramScene', { sceneName: 'LectureCapture' });  // Your scene name
+    await obs.call("SetCurrentProgramScene", { sceneName: "LectureCapture" }); // Your scene name
 
-    await obs.call('StartRecord');
-    console.log('OBS recording started');
+    await obs.call("StartRecord");
+    console.log(`OBS recording started → ${tempFile}`);
   } catch (err) {
-    console.error('Start recording failed:', err);
+    console.error("Start recording failed:", err);
     throw err;
   }
 }
@@ -471,41 +514,41 @@ async function startOBSRecording(obs, tempFile) {
 async function pauseOBSRecording(obs) {
   await ensureOBSConnected(obs);
   try {
-    await obs.call('PauseRecord');
-    console.log('OBS recording paused');
+    await obs.call("PauseRecord");
+    console.log("OBS recording paused");
   } catch (err) {
-    console.error('Pause failed:', err);
+    console.error("Pause failed:", err);
   }
 }
 
 async function resumeOBSRecording(obs) {
   await ensureOBSConnected(obs);
   try {
-    await obs.call('ResumeRecord');
-    console.log('OBS recording resumed');
+    await obs.call("ResumeRecord");
+    console.log("OBS recording resumed");
   } catch (err) {
-    console.error('Resume failed:', err);
+    console.error("Resume failed:", err);
   }
 }
 
 async function stopOBSRecording(obs, tempFile) {
   await ensureOBSConnected(obs);
   try {
-    const response = await obs.call('StopRecord');
-    console.log('OBS recording stopped');
+    const response = await obs.call("StopRecord");
+    console.log("OBS recording stopped");
 
     // Wait for file to finalize (OBS async write)
-    await new Promise(resolve => setTimeout(resolve, 2000));
+    await new Promise((resolve) => setTimeout(resolve, 5000));
 
-    return response.outputPath || tempFile;  // Fallback to expected path
+    return response.outputPath || tempFile; // Fallback to expected path
   } catch (err) {
-    console.error('Stop recording failed:', err);
+    console.error("Stop recording failed:", err);
     throw err;
   }
 }
 
 module.exports = {
-  handleVideo: (page, obs, opts) => handleVideo(page, obs, opts),  // Pass obs
+  handleVideo: (page, obs, opts) => handleVideo(page, obs, opts), // Pass obs
   fetchLessonMetadata,
   sanitizeFilename,
   validateRecording,

@@ -1,0 +1,389 @@
+/*
+  index.js
+
+  Entry point for course batch recorder.
+
+  Usage:
+    node index.js "https://igate.testpress.in/courses/5/contents/2508/?content_detail_v2=true"
+*/
+
+const fs = require("fs");
+const path = require("path");
+const { firefox } = require("playwright");
+const { spawn, execSync } = require("child_process");
+
+const playbackEngine = require("./playbackEngine");
+const progressManager = require("./progressManager");
+const { goToNextLesson } = require("./navigation");
+const { runBatch } = require("./batchController");
+
+const LOCK_FILE = path.join(__dirname, "batch.lock");
+
+const REAL_MONITOR = "eDP-1"; // ← CHANGE THIS to your real monitor name (run `hyprctl monitors` to find it)
+const VIRTUAL_MONITOR = "HEADLESS-2";
+const VIRTUAL_WORKSPACE = 10; // Unused high number
+// const VIRTUAL_WORKSPACE = "special:recording"; // Unused high number
+
+if (!process.argv.includes("--test")) {
+  if (fs.existsSync(LOCK_FILE)) {
+    console.error("Another instance appears to be running. Exiting.");
+    process.exit(1);
+  }
+
+  fs.writeFileSync(LOCK_FILE, String(process.pid));
+}
+
+// const PROFILE_PATH = "/home/mkso/.config/chromium-record";
+const PROFILE_PATH = "/home/mkso/.config/mozilla/firefox/1rtzwt29.REC"; // New separate path
+
+let browserContext = null;
+
+process.on("SIGINT", async () => {
+  console.log("\nGraceful shutdown initiated...");
+
+  if (browserContext) {
+    await browserContext.close();
+  }
+
+  if (fs.existsSync(LOCK_FILE)) {
+    fs.unlinkSync(LOCK_FILE);
+  }
+
+  process.exit(0);
+});
+
+let stopRequested = false;
+
+process.on("SIGINT", () => {
+  if (!stopRequested) {
+    console.log("\nGraceful shutdown requested. Finishing current lecture...");
+    stopRequested = true;
+  }
+});
+
+async function main() {
+  const args = process.argv.slice(2);
+
+  const startUrl = args.find((arg) => arg.startsWith("http"));
+  const isTestMode = args.includes("--test");
+
+  if (!startUrl) {
+    console.error("Error: Please provide starting lesson URL.");
+    process.exit(1);
+  }
+
+  const courseIdMatch = startUrl.match(/courses\/(\d+)/);
+  if (!courseIdMatch) {
+    throw new Error("Invalid course URL.");
+  }
+
+  // const courseId = courseIdMatch[1];
+
+  console.log(`Starting batch from: ${startUrl}`);
+
+  try {
+    // Check if rec_sink already exists
+    execSync("pactl list sinks short | grep rec_sink", { stdio: "ignore" });
+    console.log("rec_sink already exists");
+  } catch {
+    // Create it
+    execSync(
+      "pactl load-module module-null-sink sink_name=rec_sink sink_properties=device.description=RecordingSink",
+    );
+    console.log("Created rec_sink null sink");
+  }
+
+  // Also create the monitor source (for recording from it)
+  try {
+    execSync("pactl list sources short | grep rec_sink.monitor", {
+      stdio: "ignore",
+    });
+  } catch {
+    console.log(
+      "rec_sink.monitor should appear automatically after sink creation",
+    );
+  }
+
+  browserContext = await firefox.launchPersistentContext(PROFILE_PATH, {
+    executablePath: "/usr/bin/firefox", // or just omit for default
+    headless: false,
+    args: [
+      "--no-default-browser-check",
+      "--disable-infobars",
+      "--disable-session-crashed-bubble",
+      "--hide-crash-restore-bubble",
+      "--noerrdialogs",
+      "--no-remote", // Avoid remote debugging conflicts
+      "--new-instance",
+      "--enable-features=WebRender", // Force WebRender (good on NVIDIA)
+      "--enable-vaapi", // Enable VA-API
+      "--ozone-platform=wayland",
+      "--ozone-platform-hint=wayland",
+    ],
+    env: {
+      ...process.env,
+      PULSE_SINK: "rec_sink",
+      MOZ_ENABLE_WAYLAND: "1", // Optional: force Wayland
+      // NVIDIA PRIME offload
+      __NV_PRIME_RENDER_OFFLOAD: "1",
+      __GLX_VENDOR_LIBRARY_NAME: "nvidia",
+      __VK_LAYER_NV_optimus: "NVIDIA_only",
+      GBM_BACKEND: "nvidia-drm",
+      LIBVA_DRIVER_NAME: "nvidia",
+      NVD_BACKEND: "direct",
+      MOZ_DISABLE_RDD_SANDBOX: "1",
+      MOZ_WEBRENDER: "1",
+      MOZ_X11_EGL: "1",
+    },
+    // No need for massive NVIDIA offload flags — Firefox handles it better
+  });
+
+  const obs = isTestMode ? null : await playbackEngine.connectToOBS(); // Connect once
+
+  const page = await browserContext.newPage();
+
+  // // Close any unwanted internal tabs that Firefox opens on startup
+  // const pages = browserContext.pages();
+  // for (const p of pages) {
+  //   if (p !== page && !p.url().includes(startUrl)) {
+  //     await p.close();
+  //   }
+  // }
+  //
+  // // Ensure the main page is focused and load the URL
+  // await page.bringToFront();
+
+  page.setDefaultTimeout(0);
+  page.setDefaultNavigationTimeout(0);
+
+  try {
+    const lastCompleted = progressManager.getLastCompleted();
+
+    if (lastCompleted) {
+      console.log(`Resuming from last completed: ${lastCompleted}`);
+      await page.goto(lastCompleted, { waitUntil: "networkidle" });
+
+      const hasNext = await goToNextLesson(page);
+
+      if (!hasNext && !isTestMode) {
+        console.log("Last lecture already completed. Nothing to resume.");
+        process.exit(0);
+      }
+    } else {
+      await page.goto(startUrl, { waitUntil: "networkidle" });
+    }
+
+    // Wait until either video OR login form appears
+    await page.waitForFunction(
+      () => {
+        const video = document.querySelector("video");
+        const loginInput = document.querySelector('input[type="password"]');
+        return video || loginInput;
+      },
+      { timeout: 0 },
+    );
+
+    const isLoggedOut = await page.evaluate(() => {
+      return !!document.querySelector('input[type="password"]');
+    });
+
+    if (isLoggedOut) {
+      console.log("\nLogin required. Please log in manually...");
+
+      // Wait until login completes and video appears
+      await page.waitForSelector("video", { timeout: 0 });
+
+      console.log("Login detected. Continuing batch...");
+    }
+
+    if (isTestMode) {
+      console.log("TEST MODE: Launching Firefox for manual debugging");
+
+      // Clean up any extra tabs
+      const pages = browserContext.pages();
+      for (const p of pages) {
+        if (p !== page) {
+          await p.close().catch(() => {});
+        }
+      }
+
+      // Load URL with aggressive wait
+      console.log(`Loading ${startUrl}...`);
+      await page.goto(startUrl, {
+        waitUntil: "domcontentloaded",
+        timeout: 60000,
+      });
+      await page
+        .waitForLoadState("networkidle", { timeout: 45000 })
+        .catch(() => {
+          console.warn("Network idle timeout - page may still load");
+        });
+
+      // Bring to front and focus
+      await page.bringToFront();
+      await page.evaluate(() => window.focus());
+
+      console.log(
+        "Firefox is now open on the lecture page (or login if needed).",
+      );
+      console.log("Interact manually. Ctrl+C to exit.");
+
+      return new Promise(() => {}); // Keep process alive
+    } else {
+      let chromiumAddress = null;
+
+      // Create headless virtual output and find its name reliably
+      try {
+        const monitorsRaw = execSync("hyprctl monitors -j", {
+          encoding: "utf8",
+        });
+        const monitors = JSON.parse(monitorsRaw);
+        const headlessExists = monitors.some((m) => m.name === VIRTUAL_MONITOR);
+        if (!headlessExists) {
+          execSync(`hyprctl output create headless ${VIRTUAL_MONITOR}`);
+          console.log(
+            `HEADLESS monitor not active. Created new headless output ${VIRTUAL_MONITOR}`,
+          );
+        } else {
+          console.log(`Existing headless output detected: ${VIRTUAL_MONITOR}`);
+        }
+
+        await new Promise((r) => setTimeout(r, 800)); // Wait for registration
+
+        const updatedMonitorsRaw = execSync("hyprctl monitors -j", {
+          encoding: "utf8",
+        });
+        const updatedMonitors = JSON.parse(updatedMonitorsRaw);
+        const headlessMonitors = updatedMonitors.find(
+          (m) => m.name === VIRTUAL_MONITOR,
+        );
+
+        if (!headlessMonitors) {
+          throw new Error(`HEADLESS-2 not found after creation attempt`);
+        }
+
+        execSync(
+          `hyprctl keyword monitor ${VIRTUAL_MONITOR},1920x1080@60,auto,1`,
+        );
+        // execSync(
+        //   `hyprctl keyword monitor ${VIRTUAL_MONITOR},1920x1080@60,auto,1,bitdepth,8`,
+        // );
+        console.log(
+          `Configured ${VIRTUAL_MONITOR} to 1920x1080@60, bitdepth 8`,
+        );
+
+        // Find Chromium address
+        try {
+          const output = execSync("hyprctl clients -j", { encoding: "utf8" });
+          const clients = JSON.parse(output);
+          const chromium = clients.find(
+            (c) => c.class === "chromium" && c.title.includes("i-GATE"),
+          );
+          chromiumAddress = chromium?.address;
+        } catch (err) {
+          console.warn("No Chromium address:", err.message);
+        }
+
+        if (chromiumAddress) {
+          // Move silently
+          execSync(
+            `hyprctl dispatch movetoworkspacesilent ${VIRTUAL_WORKSPACE},address:${chromiumAddress}`,
+          );
+          await new Promise((r) => setTimeout(r, 1500));
+
+          console.log(`Moved Chromium to workspace ${VIRTUAL_WORKSPACE}`);
+        } else {
+          console.warn("No Chromium address found — skipping move");
+        }
+        // ----------------------------------------------------------------------------------
+
+        // Optional: Make sure wayvnc is not already running from previous run
+        // execSync("pkill -f wayvnc || true");
+
+        // Start wayvnc EARLY — before workspace assign or move
+        const vncProcess = spawn(
+          "wayvnc",
+          ["-o", VIRTUAL_MONITOR, "--no-auth"],
+          {
+            detached: true,
+            stdio: "ignore",
+          },
+        );
+        vncProcess.unref();
+        console.log(`wayvnc started EARLY on ${VIRTUAL_MONITOR}`);
+
+        await new Promise((r) => setTimeout(r, 1000)); // Give wayvnc time to attach
+        // Move the entire workspace to the headless monitor (repo-style)
+        execSync(
+          `hyprctl dispatch moveworkspacetomonitor ${VIRTUAL_WORKSPACE} ${VIRTUAL_MONITOR}`,
+        );
+        await new Promise((r) => setTimeout(r, 500));
+
+        // Activate the workspace briefly to commit the binding
+        execSync(`hyprctl dispatch workspace ${VIRTUAL_WORKSPACE}`);
+        await new Promise((r) => setTimeout(r, 300));
+        execSync(`hyprctl dispatch fullscreen 3`);
+        await new Promise((r) => setTimeout(r, 300));
+        console.log(
+          `Moved workspace ${VIRTUAL_WORKSPACE} to ${VIRTUAL_MONITOR}`,
+        );
+
+        // Return focus to your real monitor (prevents getting stuck)
+        execSync(`hyprctl dispatch focusmonitor ${REAL_MONITOR}`);
+        console.log(`Focus returned to ${REAL_MONITOR}`);
+      } catch (err) {
+        console.error("Headless setup failed:", err.message);
+      }
+    } // -------------------------------------------------------------------------------
+
+    try {
+      // Temporarily stop hypridle to prevent locking/DPMS off
+      execSync("pkill -x hypridle || true");
+      execSync(
+        'notify-send "igate-recorder" "Idle lock/DPMS disabled during batch"',
+      );
+      console.log(
+        "hypridle stopped (idle lock/DPMS inhibited during recording)",
+      );
+    } catch (err) {
+      console.warn("Failed to stop hypridle:", err.message);
+    }
+
+    await runBatch(
+      page,
+      progressManager,
+      playbackEngine,
+      obs,
+      () => stopRequested,
+    );
+  } catch (err) {
+    console.error("Fatal error:", err);
+  } finally {
+    if (!isTestMode) {
+      if (VIRTUAL_MONITOR) {
+        execSync(`hyprctl output destroy ${VIRTUAL_MONITOR}`);
+        console.log(`Destroyed ${VIRTUAL_MONITOR}`);
+      }
+      execSync("pkill wayvnc || true");
+      try {
+        // Restart hypridle
+        execSync("uwsm-app -- hypridle >/dev/null 2>&1 &");
+        console.log("hypridle restarted (idle lock/DPMS re-enabled)");
+      } catch (err) {
+        console.warn("Failed to restart hypridle:", err.message);
+      }
+    }
+
+    if (!isTestMode) {
+      await browserContext.close();
+    }
+    if (obs) {
+      obs.disconnect();
+    }
+    if (!isTestMode && fs.existsSync(LOCK_FILE)) {
+      fs.unlinkSync(LOCK_FILE);
+    }
+  }
+}
+
+main();
