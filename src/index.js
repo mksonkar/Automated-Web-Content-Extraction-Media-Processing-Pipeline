@@ -36,6 +36,20 @@ if (!process.argv.includes("--test")) {
 const PROFILE_PATH = "/home/mkso/.config/chromium-record";
 
 let browserContext = null;
+let shuttingDown = false;
+
+async function cleanup() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  try {
+    if (browserContext) {
+      await browserContext.close();
+    }
+  } catch (e) {
+    console.error("Cleanup error:", e);
+  }
+}
 
 process.on("SIGINT", async () => {
   console.log("\nGraceful shutdown initiated...");
@@ -109,52 +123,72 @@ async function main() {
     ignoreDefaultArgs: ["--enable-automation"],
     viewport: null,
     args: [
-      "--enable-features=UseOzonePlatform",
-      // "--ozone-platform=wayland",
-      // "--ozone-platform-hint=wayland",
-      "--ozone-platform=x11",
-      "--autoplay-policy=no-user-gesture-required",
-      "--disable-blink-features=AutomationControlled",
-      "--no-sandbox",
-      "--disable-gpu-sandbox", // Disable GPU process sandbox
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-session-crashed-bubble", // Hides the bubble in many cases
-      "--hide-crash-restore-bubble", // Chrome 113+ specific flag
-      "--noerrdialogs", // Suppresses error dialogs in general
-      "--disable-infobars", // Hides top infobars/popups
-      "--ignore-gpu-blocklist", // Bypass blocklist for NVIDIA
-      "--enable-zero-copy", // Better zero-copy decode
-      "--use-gl=angle", // Keep for Vulkan/GL
-      "--use-angle=gl",
+      "--ozone-platform=wayland",
+      "--ignore-gpu-blocklist",
+      "--enable-zero-copy",
       "--enable-features=AcceleratedVideoEncoder,AcceleratedVideoDecodeLinuxGL,VaapiOnNvidiaGPUs",
 
-      // "--enable-gpu-rasterization",
-      // "--canvas-oop-rasterization",
-      "--disable-gpu-driver-bug-workarounds",
-      "--enable-accelerated-video-encode", // Force hardware encode
-      // "--enable-vaapi-video-encode", // VA-API encode
-      "--disable-features=UseChromeOSDirectVideoDecoder",
-      // "--enable-features=VaapiVideoEncoder,VaapiVideoDecoder,CanvasOopRasterization",
-      // "--enable-features=NvEncVideoEncode", // Force NVENC
-      "--disable-software-video-encoder", // Block software fallback
-      "--disable-software-video-decoder",
+      // UI suppression
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-session-crashed-bubble",
+      "--disable-infobars",
+
+      // automation hygiene
+      "--autoplay-policy=no-user-gesture-required",
+      "--disable-blink-features=AutomationControlled",
+      // "--password-store=basic",
+      "--use-mock-keychain",
+
+      // reduce background noise
+      "--disable-sync",
+      "--disable-background-networking",
+      "--disable-component-update",
+
+      // "--enable-features=UseOzonePlatform",
+      // "--ozone-platform=wayland",
+      // "--ozone-platform-hint=wayland",
+      // // "--ozone-platform=x11",
+      // "--autoplay-policy=no-user-gesture-required",
+      // "--disable-blink-features=AutomationControlled",
+      // "--no-sandbox",
+      // "--disable-gpu-sandbox", // Disable GPU process sandbox
+      // "--no-first-run",
+      // "--disable-session-crashed-bubble", // Hides the bubble in many cases
+      // "--hide-crash-restore-bubble", // Chrome 113+ specific flag
+      // "--noerrdialogs", // Suppresses error dialogs in general
+      // "--disable-infobars", // Hides top infobars/popups
+      // "--ignore-gpu-blocklist", // Bypass blocklist for NVIDIA
+      // "--enable-zero-copy", // Better zero-copy decode
+      // // "--use-gl=angle", // Keep for Vulkan/GL
+      // // "--use-angle=gl",
+      // "--enable-features=AcceleratedVideoEncoder,AcceleratedVideoDecodeLinuxGL,VaapiOnNvidiaGPUs",
+      //
+      // // "--enable-gpu-rasterization",
+      // // "--canvas-oop-rasterization",
+      // "--disable-gpu-driver-bug-workarounds",
+      // // "--enable-vaapi-video-encode", // VA-API encode
+      // "--disable-features=UseChromeOSDirectVideoDecoder",
+      // // "--enable-features=VaapiVideoEncoder,VaapiVideoDecoder,CanvasOopRasterization",
+      // // "--enable-features=NvEncVideoEncode", // Force NVENC
+      // "--disable-software-video-encoder", // Block software fallback
+      // "--disable-software-video-decoder",
     ],
     env: {
       ...process.env, // preserve all other env vars
       PULSE_SINK: "rec_sink", // ← this is what Chromium sees
-      __NV_PRIME_RENDER_OFFLOAD: "1", // Offload to NVIDIA
-      __GLX_VENDOR_LIBRARY_NAME: "nvidia", // Use NVIDIA GLX
-      __VK_LAYER_NV_optimus: "NVIDIA_only",
-      GBM_BACKEND: "nvidia-drm", // GBM backend
-      LIBVA_DRIVER_NAME: "nvidia", // Force NVIDIA VA-API
-      NVD_BACKEND: "direct", // Direct NVIDIA backend
-      MOZ_DISABLE_RDD_SANDBOX: "1", // Bypass sandbox for VA-API
-      MOZ_X11_EGL: "1", // EGL on X11 for VA-API
-      MOZ_WEBRENDER: "1", // Force WebRender
-      __NV_PRIME_RENDER_OFFLOAD_PROVIDER: "NVIDIA Corporation",
-      __EGL_VENDOR_LIBRARY_FILENAMES:
-        "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
+      // __NV_PRIME_RENDER_OFFLOAD: "1", // Offload to NVIDIA
+      // __GLX_VENDOR_LIBRARY_NAME: "nvidia", // Use NVIDIA GLX
+      // __VK_LAYER_NV_optimus: "NVIDIA_only",
+      // GBM_BACKEND: "nvidia-drm", // GBM backend
+      // LIBVA_DRIVER_NAME: "nvidia", // Force NVIDIA VA-API
+      // NVD_BACKEND: "direct", // Direct NVIDIA backend
+      // MOZ_DISABLE_RDD_SANDBOX: "1", // Bypass sandbox for VA-API
+      // MOZ_X11_EGL: "1", // EGL on X11 for VA-API
+      // MOZ_WEBRENDER: "1", // Force WebRender
+      // __NV_PRIME_RENDER_OFFLOAD_PROVIDER: "NVIDIA Corporation",
+      // __EGL_VENDOR_LIBRARY_FILENAMES:
+      //   "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
     },
   });
 
