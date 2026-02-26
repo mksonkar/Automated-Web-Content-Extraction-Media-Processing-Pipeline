@@ -21,7 +21,7 @@ const LOCK_FILE = path.join(__dirname, "batch.lock");
 
 const REAL_MONITOR = "eDP-1"; // ← CHANGE THIS to your real monitor name (run `hyprctl monitors` to find it)
 const VIRTUAL_MONITOR = "HEADLESS-2";
-const VIRTUAL_WORKSPACE = 10; // Unused high number
+const VIRTUAL_WORKSPACE = "name:rec"; // Unused high number
 // const VIRTUAL_WORKSPACE = "special:recording"; // Unused high number
 
 if (!process.argv.includes("--test")) {
@@ -33,33 +33,115 @@ if (!process.argv.includes("--test")) {
   fs.writeFileSync(LOCK_FILE, String(process.pid));
 }
 
-// const PROFILE_PATH = "/home/mkso/.config/chromium-record";
-const PROFILE_PATH = "/home/mkso/.config/mozilla/firefox/1rtzwt29.REC"; // New separate path
+// const PROFILE_PATH = "/home/mkso/.mozilla/firefox/684xio0y.REC";
+// const PROFILE_PATH = "/home/mkso/.mozilla/firefox/6mvuvplf.default-default";
+const PROFILE_PATH = "/home/mkso/.mozilla/firefox/automation-record";
 
 let browserContext = null;
-
+// let shuttingDown = false;
+let stopRequested = false;
 process.on("SIGINT", async () => {
-  console.log("\nGraceful shutdown initiated...");
-
-  if (browserContext) {
-    await browserContext.close();
+  if (!stopRequested) {
+    console.log("\nGraceful shutdown requested. Finishing current lecture...");
+    stopRequested = true;
+    console.log("\nGraceful shutdown initiated...");
   }
 
-  if (fs.existsSync(LOCK_FILE)) {
-    fs.unlinkSync(LOCK_FILE);
+  try {
+    if (browserContext) {
+      await browserContext.close();
+    }
+  } catch (err) {
+    console.error("Browser close error:", err);
   }
+  try {
+    execSync("pkill -f firefox");
+  } catch {}
+
+  try {
+    if (fs.existsSync(LOCK_FILE)) {
+      fs.unlinkSync(LOCK_FILE);
+    }
+  } catch {}
 
   process.exit(0);
 });
 
-let stopRequested = false;
+async function routeFirefoxToRecSink(maxWaitMs = 10000) {
+  const start = Date.now();
 
-process.on("SIGINT", () => {
-  if (!stopRequested) {
-    console.log("\nGraceful shutdown requested. Finishing current lecture...");
-    stopRequested = true;
+  while (Date.now() - start < maxWaitMs) {
+    try {
+      // Find sink-input ID for firefox process
+      const output = execSync(`
+        pactl list sink-inputs |
+        awk '
+          /Sink Input/ { id=$3 }
+          /application.process.binary = "firefox"/ { print id }
+        '
+      `)
+        .toString()
+        .trim();
+
+      if (output) {
+        const sinkInputId = output.split("\n")[0].trim();
+
+        execSync(`pactl move-sink-input ${sinkInputId} rec_sink`);
+
+        console.log(`Moved Firefox audio stream ${sinkInputId} → rec_sink`);
+
+        return true;
+      }
+    } catch {}
+
+    await new Promise((r) => setTimeout(r, 500));
   }
-});
+
+  console.warn("Firefox audio stream not detected within timeout");
+  return false;
+}
+
+// Find Firefox address
+function getFirefoxWindowAddress() {
+  try {
+    const output = execSync("hyprctl clients -j", { encoding: "utf8" });
+    const clients = JSON.parse(output);
+
+    const firefox = clients.find((c) => {
+      const classLower = (c.class || "").toLowerCase();
+      const titleLower = (c.title || "").toLowerCase();
+
+      // Broader matching for class/title variations
+      return (
+        classLower.includes("firefox") &&
+        (titleLower.includes("i-gate") ||
+          titleLower.includes("igate") ||
+          titleLower.includes("testpress") ||
+          titleLower.includes("gate"))
+      );
+    });
+
+    if (firefox) {
+      console.log(
+        `Found Firefox window: class=${firefox.class}, title=${firefox.title}, address=${firefox.address}`,
+      );
+      return firefox.address;
+    } else {
+      console.log("No matching Firefox window found. Clients dump:");
+      console.log(
+        JSON.stringify(
+          clients.map((c) => ({ class: c.class, title: c.title })),
+          null,
+          2,
+        ),
+      );
+      return null;
+    }
+  } catch (err) {
+    console.error("Error detecting Firefox address:", err.message);
+    return null;
+  }
+}
 
 async function main() {
   const args = process.argv.slice(2);
@@ -104,57 +186,33 @@ async function main() {
     );
   }
 
-  browserContext = await firefox.launchPersistentContext(PROFILE_PATH, {
-    executablePath: "/usr/bin/firefox", // or just omit for default
+  console.log("Launching Firefox...");
+  const browser = await firefox.launch({
+    executablePath: "/usr/bin/firefox",
     headless: false,
-    args: [
-      "--no-default-browser-check",
-      "--disable-infobars",
-      "--disable-session-crashed-bubble",
-      "--hide-crash-restore-bubble",
-      "--noerrdialogs",
-      "--no-remote", // Avoid remote debugging conflicts
-      "--new-instance",
-      "--enable-features=WebRender", // Force WebRender (good on NVIDIA)
-      "--enable-vaapi", // Enable VA-API
-      "--ozone-platform=wayland",
-      "--ozone-platform-hint=wayland",
-    ],
-    env: {
-      ...process.env,
-      PULSE_SINK: "rec_sink",
-      MOZ_ENABLE_WAYLAND: "1", // Optional: force Wayland
-      // NVIDIA PRIME offload
-      __NV_PRIME_RENDER_OFFLOAD: "1",
-      __GLX_VENDOR_LIBRARY_NAME: "nvidia",
-      __VK_LAYER_NV_optimus: "NVIDIA_only",
-      GBM_BACKEND: "nvidia-drm",
-      LIBVA_DRIVER_NAME: "nvidia",
-      NVD_BACKEND: "direct",
-      MOZ_DISABLE_RDD_SANDBOX: "1",
-      MOZ_WEBRENDER: "1",
-      MOZ_X11_EGL: "1",
-    },
-    // No need for massive NVIDIA offload flags — Firefox handles it better
   });
+  browserContext = await browser.newContext({
+    viewport: null,
+  });
+  console.log("Firefox launched.");
+
+  // setTimeout(() => {
+  //   try {
+  //     execSync(`
+  //     pactl list sink-inputs short |
+  //     grep firefox |
+  //     awk '{print $1}' |
+  //     xargs -I{} pactl move-sink-input {} rec_sink
+  //   `);
+  //   } catch {}
+  // }, 3000);
 
   const obs = isTestMode ? null : await playbackEngine.connectToOBS(); // Connect once
 
   const page = await browserContext.newPage();
 
-  // // Close any unwanted internal tabs that Firefox opens on startup
-  // const pages = browserContext.pages();
-  // for (const p of pages) {
-  //   if (p !== page && !p.url().includes(startUrl)) {
-  //     await p.close();
-  //   }
-  // }
-  //
-  // // Ensure the main page is focused and load the URL
-  // await page.bringToFront();
-
-  page.setDefaultTimeout(0);
-  page.setDefaultNavigationTimeout(0);
+  // page.setDefaultTimeout(0);
+  // page.setDefaultNavigationTimeout(0);
 
   try {
     const lastCompleted = progressManager.getLastCompleted();
@@ -197,41 +255,16 @@ async function main() {
     }
 
     if (isTestMode) {
-      console.log("TEST MODE: Launching Firefox for manual debugging");
-
-      // Clean up any extra tabs
-      const pages = browserContext.pages();
-      for (const p of pages) {
-        if (p !== page) {
-          await p.close().catch(() => {});
-        }
-      }
-
-      // Load URL with aggressive wait
-      console.log(`Loading ${startUrl}...`);
-      await page.goto(startUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: 60000,
-      });
-      await page
-        .waitForLoadState("networkidle", { timeout: 45000 })
-        .catch(() => {
-          console.warn("Network idle timeout - page may still load");
-        });
-
-      // Bring to front and focus
-      await page.bringToFront();
-      await page.evaluate(() => window.focus());
-
-      console.log(
-        "Firefox is now open on the lecture page (or login if needed).",
-      );
-      console.log("Interact manually. Ctrl+C to exit.");
+      // in test mode
+      await page.waitForTimeout(500);
+      console.log("Running in TEST MODE. Batch disabled.");
+      console.log("Browser will remain open for manual interaction.");
 
       return new Promise(() => {}); // Keep process alive
     } else {
-      let chromiumAddress = null;
+      let firefoxAddress = null;
 
+      await routeFirefoxToRecSink();
       // Create headless virtual output and find its name reliably
       try {
         const monitorsRaw = execSync("hyprctl monitors -j", {
@@ -263,37 +296,25 @@ async function main() {
         }
 
         execSync(
-          `hyprctl keyword monitor ${VIRTUAL_MONITOR},1920x1080@60,auto,1`,
+          `hyprctl keyword monitor ${VIRTUAL_MONITOR},1280x720@30,0x1080,1,bitdepth,8`,
         );
         // execSync(
         //   `hyprctl keyword monitor ${VIRTUAL_MONITOR},1920x1080@60,auto,1,bitdepth,8`,
         // );
-        console.log(
-          `Configured ${VIRTUAL_MONITOR} to 1920x1080@60, bitdepth 8`,
-        );
+        console.log(`Configured ${VIRTUAL_MONITOR} to 1280x720@30, bitdepth 8`);
 
-        // Find Chromium address
-        try {
-          const output = execSync("hyprctl clients -j", { encoding: "utf8" });
-          const clients = JSON.parse(output);
-          const chromium = clients.find(
-            (c) => c.class === "chromium" && c.title.includes("i-GATE"),
-          );
-          chromiumAddress = chromium?.address;
-        } catch (err) {
-          console.warn("No Chromium address:", err.message);
-        }
+        let firefoxAddress = getFirefoxWindowAddress();
 
-        if (chromiumAddress) {
+        if (firefoxAddress) {
           // Move silently
           execSync(
-            `hyprctl dispatch movetoworkspacesilent ${VIRTUAL_WORKSPACE},address:${chromiumAddress}`,
+            `hyprctl dispatch movetoworkspacesilent ${VIRTUAL_WORKSPACE},address:${firefoxAddress}`,
           );
           await new Promise((r) => setTimeout(r, 1500));
 
-          console.log(`Moved Chromium to workspace ${VIRTUAL_WORKSPACE}`);
+          console.log(`Moved Firefox to workspace ${VIRTUAL_WORKSPACE}`);
         } else {
-          console.warn("No Chromium address found — skipping move");
+          console.warn("No Firefox address found — skipping move");
         }
         // ----------------------------------------------------------------------------------
 
@@ -322,8 +343,8 @@ async function main() {
         // Activate the workspace briefly to commit the binding
         execSync(`hyprctl dispatch workspace ${VIRTUAL_WORKSPACE}`);
         await new Promise((r) => setTimeout(r, 300));
-        execSync(`hyprctl dispatch fullscreen 3`);
-        await new Promise((r) => setTimeout(r, 300));
+        // execSync(`hyprctl dispatch fullscreen 3`);
+        // await new Promise((r) => setTimeout(r, 300));
         console.log(
           `Moved workspace ${VIRTUAL_WORKSPACE} to ${VIRTUAL_MONITOR}`,
         );

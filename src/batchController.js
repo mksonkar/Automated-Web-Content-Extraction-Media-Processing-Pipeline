@@ -107,48 +107,57 @@ async function resolveBatchFolder(page, playbackEngine) {
 
 async function runBatch(page, progressManager, playbackEngine, obs) {
   const batchFolder = await resolveBatchFolder(page, playbackEngine);
-
   console.log(`\nBatch Folder: ${batchFolder}`);
 
   while (true) {
-    const currentUrl = page.url();
+    try {
+      const currentUrl = page.url();
+      console.log(`\n=== Recording: ${currentUrl} ===`);
 
-    console.log(`\n=== Recording: ${currentUrl} ===`);
+      const metadata = await playbackEngine.fetchLessonMetadata(page);
 
-    const metadata = await playbackEngine.fetchLessonMetadata(page);
+      const index = countExistingVideos(batchFolder) + 1;
+      const padded = pad(index);
 
-    const index = countExistingVideos(batchFolder) + 1;
-    const padded = pad(index);
+      const safeTitle = playbackEngine.sanitizeFilename(metadata.title);
+      const filename = `${padded} - ${safeTitle}.mkv`;
+      const outputPath = path.join(batchFolder, filename);
 
-    const safeTitle = playbackEngine.sanitizeFilename(metadata.title);
-    const filename = `${padded} - ${safeTitle}.mkv`;
+      // if (
+      //   fs.existsSync(outputPath) &&
+      //   playbackEngine.validateRecording(outputPath, metadata.duration)
+      // ) {
+      //   console.log(`Skipping valid existing file → ${filename}`);
+      // } else {
+      //   await playbackEngine.handleVideo(page, obs, {
+      //     filename: outputPath,
+      //     duration: metadata.duration,
+      //   });
+      // }
 
-    const outputPath = path.join(batchFolder, filename);
+      await playbackEngine.handleVideo(page, obs, {
+        filename: outputPath,
+        duration: metadata.duration,
+      });
 
-    // if (
-    //   fs.existsSync(outputPath) &&
-    //   playbackEngine.validateRecording(outputPath, metadata.duration)
-    // ) {
-    //   console.log(`Skipping valid existing file → ${filename}`);
-    // } else {
-    //   await playbackEngine.handleVideo(page, obs, {
-    //     filename: outputPath,
-    //     duration: metadata.duration,
-    //   });
-    // }
+      progressManager.markCompleted(currentUrl);
 
-    await playbackEngine.handleVideo(page, obs, {
-      filename: outputPath,
-      duration: metadata.duration,
-    });
+      const hasNext = await goToNextLesson(page);
 
-    progressManager.markCompleted(currentUrl);
+      if (!hasNext) {
+        console.log("\nNo next lesson found. Batch complete.");
+        break;
+      }
+    } catch (err) {
+      console.error("Video iteration failed:", err);
 
-    const hasNext = await goToNextLesson(page);
+      // Try to move forward instead of dying
+      const hasNext = await goToNextLesson(page).catch(() => false);
 
-    if (!hasNext) {
-      console.log("\nNo next lesson found. Batch complete.");
-      break;
+      if (!hasNext) {
+        console.log("No next lesson after failure. Ending batch.");
+        break;
+      }
     }
   }
 }

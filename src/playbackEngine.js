@@ -11,8 +11,8 @@ process.env.PULSE_SINK = "rec_sink";
   Set to 2.0 for real recording.
   Keep 4.0 for fast testing.
 */
-const PLAYBACK_RATE = 1.75; //dmbs
-// const PLAYBACK_RATE = 2; //siddharth sir
+// const PLAYBACK_RATE = 1.75; //dmbs
+const PLAYBACK_RATE = 2; //siddharth sir
 
 /* ============================================================
    Utilities
@@ -24,42 +24,6 @@ function sanitizeFilename(name) {
     .replace(/\s+/g, " ")
     .trim();
 }
-
-// function getChromiumWindowAddress() {
-//   try {
-//     const output = execSync('hyprctl clients -j', { encoding: 'utf8' });
-//     const clients = JSON.parse(output);
-//
-//     const chromium = clients.find(c =>
-//       c.class === 'chromium' &&
-//       c.title.includes('i-GATE')
-//     );
-//
-//     return chromium?.address || null;
-//
-//   } catch {
-//     return null;
-//   }
-// }
-
-// function startRecorder(outputFile) {
-//   const windowAddress = getChromiumWindowAddress();
-//
-//   if (!windowAddress) {
-//     throw new Error('Chromium window not found.');
-//   }
-//
-//   return spawn('wf-recorder', [
-//     '--audio=rec_sink.monitor',
-//     '--window', windowAddress,
-//     '--file', outputFile,
-//     '--codec', 'libx264',
-//     '--pixel-format', 'yuv420p',
-//     '--framerate', '30',
-//     '--codec-option', 'crf=26',
-//     '--codec-option', 'preset=veryfast'
-//   ], { stdio: 'inherit' });
-// }
 
 /* ============================================================
    Metadata (Attempts API – stable + required for duration)
@@ -174,7 +138,9 @@ async function handleVideo(page, obs, { filename, duration }) {
 
   console.log(`Recording → ${filename}`);
 
-  let recoveredFromStall = false;
+  // let recoveredFromStall = false;
+  // let stallRecoveries = 0;
+  let recoveringFromStall = false;
 
   try {
     // Ensure video exists
@@ -234,7 +200,6 @@ async function handleVideo(page, obs, { filename, duration }) {
           }
         } catch {}
       };
-
       lockQuality();
       setInterval(lockQuality, 5000);
 
@@ -242,50 +207,72 @@ async function handleVideo(page, obs, { filename, duration }) {
       await v.play();
     }, PLAYBACK_RATE);
 
-    // Video fullscreen (native + fallback to Video.js button)
-    await page.evaluate(() => {
-      const videoContainer =
-        document.querySelector(".video-js") ||
-        document.querySelector("video")?.parentElement;
-      if (!videoContainer) return;
+    async function enterFullscreen() {
+      // Video fullscreen (native + fallback to Video.js button)
+      await page.evaluate(() => {
+        const videoContainer =
+          document.querySelector(".video-js") ||
+          document.querySelector("video")?.parentElement;
+        if (!videoContainer) return;
 
-      // Try native fullscreen first (best)
-      const fsMethod =
-        videoContainer.requestFullscreen ||
-        videoContainer.webkitRequestFullscreen ||
-        videoContainer.mozRequestFullScreen ||
-        videoContainer.msRequestFullscreen;
+        // Try native fullscreen first (best)
+        const fsMethod =
+          videoContainer.requestFullscreen ||
+          videoContainer.webkitRequestFullscreen ||
+          videoContainer.mozRequestFullScreen ||
+          videoContainer.msRequestFullscreen;
 
-      if (fsMethod && !document.fullscreenElement) {
-        fsMethod
-          .call(videoContainer)
-          .catch((err) => console.warn("Native fullscreen failed:", err));
-        // Focus video after
-        setTimeout(() => {
-          const video = document.querySelector("video");
-          if (video) video.focus();
-        }, 100);
-        return;
-      }
+        if (fsMethod && !document.fullscreenElement) {
+          fsMethod
+            .call(videoContainer)
+            .catch((err) => console.warn("Native fullscreen failed:", err));
+          // Focus video after
+          setTimeout(() => {
+            const video = document.querySelector("video");
+            if (video) video.focus();
+          }, 100);
+          return;
+        }
 
-      // Fallback: Video.js button
-      const fsButton = document.querySelector(".vjs-fullscreen-control");
-      if (fsButton) {
-        fsButton.click();
-      }
-    });
-
-    // Wait for fullscreen to activate
-    await page
-      .waitForFunction(() => document.fullscreenElement, { timeout: 5000 })
-      .catch(() => {
-        console.warn("Fullscreen activation timeout — continuing anyway");
+        // Fallback: Video.js button
+        const fsButton = document.querySelector(".vjs-fullscreen-control");
+        if (fsButton) {
+          fsButton.click();
+        }
       });
-    await page.waitForTimeout(300); // Small grace period
 
-    // Remove old file if exists
+      // Enter browser fullscreen
+      // await page.keyboard.press("F11");
+
+      // Wait for fullscreen to activate
+      await page
+        .waitForFunction(() => document.fullscreenElement, { timeout: 5000 })
+        .catch(() => {
+          console.warn("Fullscreen activation timeout — continuing anyway");
+        });
+      await page.waitForTimeout(300); // Small grace period
+    }
+
+    enterFullscreen();
+
+    // Rename old file if exists
     if (fs.existsSync(outputFile)) {
-      fs.unlinkSync(outputFile);
+      const dir = path.dirname(outputFile);
+      const ext = path.extname(outputFile);
+      const base = path.basename(outputFile, ext);
+
+      const archivedPath = path.join(dir, `${base} - OLD${ext}`);
+
+      // If OLD already exists, add timestamp to avoid overwrite
+      let finalArchivePath = archivedPath;
+
+      if (fs.existsSync(archivedPath)) {
+        const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+        finalArchivePath = path.join(dir, `${base} - OLD-${timestamp}${ext}`);
+      }
+
+      fs.renameSync(outputFile, finalArchivePath);
+      console.log(`Archived existing file → ${finalArchivePath}`);
     }
 
     // Start OBS recording
@@ -293,6 +280,19 @@ async function handleVideo(page, obs, { filename, duration }) {
 
     // Wait for video completion with stall detection + unlimited auto recovery
     while (true) {
+      if (recoveringFromStall) {
+        await page
+          .waitForFunction(
+            () => {
+              const v = document.querySelector("video");
+              return v && !v.paused && v.readyState >= 3;
+            },
+            { timeout: 8000 },
+          )
+          .catch(() => {});
+        continue;
+      }
+
       const result = await page.evaluate(() => {
         return new Promise((resolve) => {
           const v = document.querySelector("video");
@@ -311,7 +311,7 @@ async function handleVideo(page, obs, { filename, duration }) {
               return;
             }
 
-            if (v.currentTime === lastTime) {
+            if (Math.abs(v.currentTime - lastTime) < 0.05) {
               stalledFor += CHECK_INTERVAL;
             } else {
               stalledFor = 0;
@@ -334,57 +334,200 @@ async function handleVideo(page, obs, { filename, duration }) {
       }
 
       if (result.type === "stalled") {
-        console.log("Playback stalled. Pausing OBS, reloading and resuming...");
-        recoveredFromStall = true;
+        recoveringFromStall = true;
+        try {
+          console.log("Playback stalled. Reloading...");
 
-        await pauseOBSRecording(obs);
+          await page.keyboard.press("F5");
+          await page.waitForLoadState("domcontentloaded");
+          // await page.reload({
+          //   waitUntil: "domcontentloaded",
+          //   timeout: 15000,
+          // });
 
-        const resumeTime = result.currentTime || 0;
+          await page.waitForSelector("video", { timeout: 30000 });
 
-        let reloaded = false;
-        while (!reloaded) {
-          try {
-            await page.reload({
-              waitUntil: "domcontentloaded",
-              timeout: 15000,
-            });
-            await page.waitForSelector("video", { timeout: 30000 });
-            reloaded = true;
-          } catch (err) {
-            console.log("Reload failed. Waiting for network...");
-            await new Promise((r) => setTimeout(r, 5000));
-          }
+          await page.waitForFunction(
+            () => {
+              const v = document.querySelector("video");
+              return (
+                v &&
+                v.readyState >= 3 &&
+                Number.isFinite(v.duration) &&
+                v.duration > 0
+              );
+            },
+            { timeout: 15000 },
+          );
+
+          await page.evaluate((rate) => {
+            const v = document.querySelector("video");
+            if (v && v.paused) v.play();
+            v.playbackRate = rate;
+          }, PLAYBACK_RATE);
+
+          await page.waitForTimeout(2000);
+
+          await enterFullscreen();
+        } finally {
+          recoveringFromStall = false;
+          continue;
         }
-
-        // await page.evaluate(
-        //   async ({ time, rate }) => {
-        //     const v = document.querySelector("video");
-        //     if (!v) return;
-        //
-        //     if (v.readyState < 1) {
-        //       await new Promise((resolve) =>
-        //         v.addEventListener("loadedmetadata", resolve, { once: true }),
-        //       );
-        //     }
-        //
-        //     v.currentTime = time;
-        //     v.playbackRate = rate;
-        //     await v.play();
-        //   },
-        //   { time: resumeTime, rate: PLAYBACK_RATE },
-        // );
-
-        await resumeOBSRecording(obs);
-
-        console.log(`Resumed from ${resumeTime.toFixed(2)}s`);
-        continue; // go back into monitoring loop
       }
+
+      // if (result.type === "stalled") {
+      //   recoveringFromStall = true;
+      //   try {
+      //     console.log(
+      //       "Playback stalled. Reloading while continuing recording...",
+      //     );
+      //
+      //     stallRecoveries = (stallRecoveries || 0) + 1;
+      //     const MAX_STALL_RECOVERIES = 3;
+      //
+      //     if (stallRecoveries > MAX_STALL_RECOVERIES) {
+      //       console.error("Max stall recoveries exceeded. Aborting video.");
+      //       break;
+      //     }
+      //
+      //     const resumeTime = result.currentTime || 0;
+      //
+      //     let reloaded = false;
+      //     let reloadAttempts = 0;
+      //     const MAX_RELOAD_ATTEMPTS = 5;
+      //
+      //     while (!reloaded && reloadAttempts < MAX_RELOAD_ATTEMPTS) {
+      //       reloadAttempts++;
+      //       try {
+      //         await page.reload({
+      //           waitUntil: "domcontentloaded",
+      //           timeout: 15000,
+      //         });
+      //
+      //         await page.waitForSelector("video", { timeout: 30000 });
+      //         reloaded = true;
+      //       } catch {
+      //         await new Promise((r) => setTimeout(r, 5000));
+      //       }
+      //     }
+      //
+      //     if (!reloaded) {
+      //       console.error("Reload failed repeatedly. Aborting recovery.");
+      //       break;
+      //     }
+      //
+      //     // await page.evaluate(() => {
+      //     //   window.__lastCheck = undefined;
+      //     // });
+      //
+      //     // Wait until metadata ready
+      //     await page.waitForFunction(
+      //       () => {
+      //         const v = document.querySelector("video");
+      //         return (
+      //           v &&
+      //           v.readyState >= 3 &&
+      //           Number.isFinite(v.duration) &&
+      //           v.duration > 0
+      //         );
+      //       },
+      //       { timeout: 15000 },
+      //     );
+      //
+      //     // Give browser chance to auto-resume
+      //     await page.waitForTimeout(2000);
+      //
+      //     const playbackState = await page.evaluate(() => {
+      //       const v = document.querySelector("video");
+      //       if (!v) return { time: 0, paused: true };
+      //       return { time: v.currentTime, paused: v.paused };
+      //     });
+      //
+      //     // const tolerance = 1.5;
+      //     // const SAFE_BACKTRACK = 2;
+      //     //
+      //     // console.log(
+      //     //   `Before stall: ${resumeTime.toFixed(2)}s | After reload: ${playbackState.time.toFixed(2)}s`,
+      //     // );
+      //     //
+      //     // if (
+      //     //   playbackState.time >= resumeTime - tolerance &&
+      //     //   playbackState.time <= resumeTime + 0.5
+      //     // ) {
+      //     //   console.log("Natural resume successful.");
+      //     //   if (playbackState.paused) {
+      //     //     await page.evaluate(() => {
+      //     //       const v = document.querySelector("video");
+      //     //       if (v) v.play();
+      //     //     });
+      //     //   }
+      //     // } else {
+      //     //   console.log("Auto-resume failed. Forcing seek.");
+      //     //
+      //     //   const targetTime = Math.max(0, resumeTime - SAFE_BACKTRACK);
+      //     //
+      //     //   await page.evaluate(
+      //     //     async ({ time, rate }) => {
+      //     //       const v = document.querySelector("video");
+      //     //       if (!v) return;
+      //     //
+      //     //       v.pause();
+      //     //       v.currentTime = time;
+      //     //       await new Promise((resolve) => {
+      //     //         const handler = () => {
+      //     //           v.removeEventListener("seeked", handler);
+      //     //           resolve();
+      //     //         };
+      //     //         v.addEventListener("seeked", handler);
+      //     //       });
+      //     //       v.playbackRate = rate;
+      //     //       await v.play();
+      //     //     },
+      //     //     { time: targetTime, rate: PLAYBACK_RATE },
+      //     //   );
+      //     // }
+      //
+      //     // Ensure playback actually advancing
+      //     // await page.waitForFunction(
+      //     //   () => {
+      //     //     const v = document.querySelector("video");
+      //     //     if (!v || v.paused || v.readyState < 3) return false;
+      //     //
+      //     //     const now = performance.now();
+      //     //     if (!window.__lastCheck) {
+      //     //       window.__lastCheck = { time: v.currentTime, ts: now };
+      //     //       return false;
+      //     //     }
+      //     //
+      //     //     const deltaTime = v.currentTime - window.__lastCheck.time;
+      //     //     const deltaTs = now - window.__lastCheck.ts;
+      //     //
+      //     //     window.__lastCheck = { time: v.currentTime, ts: now };
+      //     //
+      //     //     return deltaTime > 0.1 && deltaTs > 400;
+      //     //   },
+      //     //   { timeout: 10000 },
+      //     // );
+      //     //
+      //     await enterFullscreen();
+      //   } finally {
+      //     console.log("Playback resumed. Recording never stopped.");
+      //     recoveringFromStall = false;
+      //     // window.__lastCheck = undefined; // reset progression tracker
+      //     continue;
+      //   }
+      // }
 
       throw new Error("Video element lost during playback.");
     }
   } finally {
     // Stop OBS
-    const finalPath = await stopOBSRecording(obs, tempFile);
+    let finalPath = tempFile;
+    try {
+      finalPath = await stopOBSRecording(obs, tempFile);
+    } catch (err) {
+      console.error("OBS stop failed:", err);
+    }
 
     // Rename temp to final
     if (fs.existsSync(finalPath)) {

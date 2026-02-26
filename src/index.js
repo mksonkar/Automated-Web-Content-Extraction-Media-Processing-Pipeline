@@ -21,7 +21,7 @@ const LOCK_FILE = path.join(__dirname, "batch.lock");
 
 const REAL_MONITOR = "eDP-1"; // ← CHANGE THIS to your real monitor name (run `hyprctl monitors` to find it)
 const VIRTUAL_MONITOR = "HEADLESS-2";
-const VIRTUAL_WORKSPACE = 10; // Unused high number
+const VIRTUAL_WORKSPACE = "name:rec"; // Unused high number
 // const VIRTUAL_WORKSPACE = "special:recording"; // Unused high number
 
 if (!process.argv.includes("--test")) {
@@ -51,28 +51,112 @@ async function cleanup() {
   }
 }
 
+let stopRequested = false;
 process.on("SIGINT", async () => {
-  console.log("\nGraceful shutdown initiated...");
-
-  if (browserContext) {
-    await browserContext.close();
+  if (!stopRequested) {
+    console.log("\nGraceful shutdown requested. Finishing current lecture...");
+    stopRequested = true;
+    console.log("\nGraceful shutdown initiated...");
   }
 
-  if (fs.existsSync(LOCK_FILE)) {
-    fs.unlinkSync(LOCK_FILE);
+  try {
+    if (browserContext) {
+      await browserContext.close();
+    }
+  } catch (err) {
+    console.error("Browser close error:", err);
   }
+  try {
+    execSync("pkill -f chromium");
+  } catch {}
+
+  try {
+    if (fs.existsSync(LOCK_FILE)) {
+      fs.unlinkSync(LOCK_FILE);
+    }
+  } catch {}
 
   process.exit(0);
 });
 
-let stopRequested = false;
+async function routeChromiumToRecSink(maxWaitMs = 10000) {
+  const start = Date.now();
 
-process.on("SIGINT", () => {
-  if (!stopRequested) {
-    console.log("\nGraceful shutdown requested. Finishing current lecture...");
-    stopRequested = true;
+  while (Date.now() - start < maxWaitMs) {
+    try {
+      // Find sink-input ID for chromium process
+      const output = execSync(`
+        pactl list sink-inputs |
+        awk '
+          /Sink Input/ { id=$3 }
+          /application.process.binary = "chromium"/ { print id }
+        '
+      `)
+        .toString()
+        .trim();
+
+      if (output) {
+        const sinkInputId = output.split("\n")[0].trim();
+
+        execSync(`pactl move-sink-input ${sinkInputId} rec_sink`);
+
+        console.log(`Moved Chromium audio stream ${sinkInputId} → rec_sink`);
+
+        return true;
+      }
+    } catch {}
+
+    await new Promise((r) => setTimeout(r, 500));
   }
-});
+
+  console.warn("Chromium audio stream not detected within timeout");
+  return false;
+}
+
+// Find Chromium address
+function getChromiumWindowAddress() {
+  try {
+    const output = execSync("hyprctl clients -j", { encoding: "utf8" });
+    const clients = JSON.parse(output);
+
+    const chromium = clients.find((c) => {
+      const classLower = (c.class || "").toLowerCase();
+      const titleLower = (c.title || "").toLowerCase();
+
+      // Broader matching for class/title variations
+      return (
+        (classLower.includes("chromium") ||
+          classLower.includes("chrome") ||
+          classLower.includes("google-chrome") ||
+          classLower.includes("org.chromium")) &&
+        (titleLower.includes("i-gate") ||
+          titleLower.includes("igate") ||
+          titleLower.includes("testpress") ||
+          titleLower.includes("gate"))
+      );
+    });
+
+    if (chromium) {
+      console.log(
+        `Found Chromium window: class=${chromium.class}, title=${chromium.title}, address=${chromium.address}`,
+      );
+      return chromium.address;
+    } else {
+      console.log("No matching Chromium window found. Clients dump:");
+      console.log(
+        JSON.stringify(
+          clients.map((c) => ({ class: c.class, title: c.title })),
+          null,
+          2,
+        ),
+      );
+      return null;
+    }
+  } catch (err) {
+    console.error("Error detecting Chromium address:", err.message);
+    return null;
+  }
+}
 
 async function main() {
   const args = process.argv.slice(2);
@@ -124,15 +208,22 @@ async function main() {
     viewport: null,
     args: [
       "--ozone-platform=wayland",
+      "--enable-features=UseOzonePlatform",
+      "--enable-features=WaylandLinuxDrmSyncobj",
+      "--start-fullscreen",
       "--ignore-gpu-blocklist",
       "--enable-zero-copy",
       "--enable-features=AcceleratedVideoEncoder,AcceleratedVideoDecodeLinuxGL,VaapiOnNvidiaGPUs",
+      // "--disable-features=UseChromeOSDirectVideoDecoder",
+      // "--disable-gpu-driver-bug-workarounds",
 
       // UI suppression
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-session-crashed-bubble",
       "--disable-infobars",
+      "--hide-crash-restore-bubble", // Chrome 113+ specific flag
+      "--noerrdialogs", // Suppresses error dialogs in general
 
       // automation hygiene
       "--autoplay-policy=no-user-gesture-required",
@@ -145,7 +236,6 @@ async function main() {
       "--disable-background-networking",
       "--disable-component-update",
 
-      // "--enable-features=UseOzonePlatform",
       // "--ozone-platform=wayland",
       // "--ozone-platform-hint=wayland",
       // // "--ozone-platform=x11",
@@ -158,7 +248,6 @@ async function main() {
       // "--hide-crash-restore-bubble", // Chrome 113+ specific flag
       // "--noerrdialogs", // Suppresses error dialogs in general
       // "--disable-infobars", // Hides top infobars/popups
-      // "--ignore-gpu-blocklist", // Bypass blocklist for NVIDIA
       // "--enable-zero-copy", // Better zero-copy decode
       // // "--use-gl=angle", // Keep for Vulkan/GL
       // // "--use-angle=gl",
@@ -166,9 +255,7 @@ async function main() {
       //
       // // "--enable-gpu-rasterization",
       // // "--canvas-oop-rasterization",
-      // "--disable-gpu-driver-bug-workarounds",
       // // "--enable-vaapi-video-encode", // VA-API encode
-      // "--disable-features=UseChromeOSDirectVideoDecoder",
       // // "--enable-features=VaapiVideoEncoder,VaapiVideoDecoder,CanvasOopRasterization",
       // // "--enable-features=NvEncVideoEncode", // Force NVENC
       // "--disable-software-video-encoder", // Block software fallback
@@ -192,9 +279,21 @@ async function main() {
     },
   });
 
+  // setTimeout(() => {
+  //   try {
+  //     execSync(`
+  //     pactl list sink-inputs short |
+  //     grep chromium |
+  //     awk '{print $1}' |
+  //     xargs -I{} pactl move-sink-input {} rec_sink
+  //   `);
+  //   } catch {}
+  // }, 3000);
+
   const obs = isTestMode ? null : await playbackEngine.connectToOBS(); // Connect once
 
   const page = await browserContext.newPage();
+  await routeChromiumToRecSink();
 
   page.setDefaultTimeout(0);
   page.setDefaultNavigationTimeout(0);
@@ -280,59 +379,15 @@ async function main() {
         }
 
         execSync(
-          `hyprctl keyword monitor ${VIRTUAL_MONITOR},1920x1080@60,auto,1`,
+          `hyprctl keyword monitor ${VIRTUAL_MONITOR},1280x720@30,auto,1,bitdepth,8`,
         );
+        console.log(`Configured ${VIRTUAL_MONITOR} to 1280x720@30, bitdepth 8`);
         // execSync(
-        //   `hyprctl keyword monitor ${VIRTUAL_MONITOR},1920x1080@60,auto,1,bitdepth,8`,
+        //   `hyprctl keyword monitor ${VIRTUAL_MONITOR},1920x1080@30,auto,1,bitdepth,8`,
         // );
-        console.log(
-          `Configured ${VIRTUAL_MONITOR} to 1920x1080@60, bitdepth 8`,
-        );
-
-        // Find Chromium address
-        function getChromiumWindowAddress() {
-          try {
-            const output = execSync("hyprctl clients -j", { encoding: "utf8" });
-            const clients = JSON.parse(output);
-
-            const chromium = clients.find((c) => {
-              const classLower = (c.class || "").toLowerCase();
-              const titleLower = (c.title || "").toLowerCase();
-
-              // Broader matching for class/title variations
-              return (
-                (classLower.includes("chromium") ||
-                  classLower.includes("chrome") ||
-                  classLower.includes("google-chrome") ||
-                  classLower.includes("org.chromium")) &&
-                (titleLower.includes("i-gate") ||
-                  titleLower.includes("igate") ||
-                  titleLower.includes("testpress") ||
-                  titleLower.includes("gate"))
-              );
-            });
-
-            if (chromium) {
-              console.log(
-                `Found Chromium window: class=${chromium.class}, title=${chromium.title}, address=${chromium.address}`,
-              );
-              return chromium.address;
-            } else {
-              console.log("No matching Chromium window found. Clients dump:");
-              console.log(
-                JSON.stringify(
-                  clients.map((c) => ({ class: c.class, title: c.title })),
-                  null,
-                  2,
-                ),
-              );
-              return null;
-            }
-          } catch (err) {
-            console.error("Error detecting Chromium address:", err.message);
-            return null;
-          }
-        }
+        // console.log(
+        //   `Configured ${VIRTUAL_MONITOR} to 1920x1080@30, bitdepth 8`,
+        // );
 
         let chromiumAddress = getChromiumWindowAddress();
 
@@ -374,8 +429,8 @@ async function main() {
         // Activate the workspace briefly to commit the binding
         execSync(`hyprctl dispatch workspace ${VIRTUAL_WORKSPACE}`);
         await new Promise((r) => setTimeout(r, 300));
-        execSync(`hyprctl dispatch fullscreen 3`);
-        await new Promise((r) => setTimeout(r, 300));
+        // execSync(`hyprctl dispatch fullscreen 3`);
+        // await new Promise((r) => setTimeout(r, 300));
         console.log(
           `Moved workspace ${VIRTUAL_WORKSPACE} to ${VIRTUAL_MONITOR}`,
         );
